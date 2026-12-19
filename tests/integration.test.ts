@@ -1,0 +1,649 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { OrcaWorkerApi } from "orca/worker";
+import { isReadableQuota, shouldBoop } from "../src/core/guard";
+import {
+  buildCronLine,
+  buildLaunchdPlist,
+  buildWindowsTaskArgs,
+  syncOsSchedule,
+  updateCrontab,
+} from "../src/core/os-scheduler";
+import { rankAccount } from "../src/core/priority";
+import { quotaAttemptAfter, quotaRefreshAt } from "../src/core/quota-refresh";
+import { appendActivity, createSerializer, withDiskLock } from "../src/core/state";
+import activate, { deactivate } from "../src/main";
+import { computeProviderHeroes } from "../src/panel/app";
+import { antigravity, parseAntigravityPools } from "../src/providers/antigravity";
+import { claude } from "../src/providers/claude";
+import { codex } from "../src/providers/codex";
+import {
+  buildProviderSnapshots,
+  lookupFallbackWindow,
+  mergeQuotaReadings,
+  parseAccountListJson,
+  parseUsageReadingsJson,
+  type RawAccountListResult,
+  readAntigravitySnapshots,
+  saveQuotaProbe,
+} from "../src/providers/orca-accounts";
+import { type Action, defaultView, type PanelState } from "../src/shared/protocol";
+import { defaults, parseSettings, settingsSchema } from "../src/shared/settings";
+import { account, at, now } from "./fixtures";
+
+test("Orca scalar settings and provider maps round trip and reject malformed values", () => {
+  const host = Object.fromEntries(settingsSchema.map((s) => [s.key, s.default]));
+  assert.deepEqual(parseSettings(host), defaults);
+  assert.equal(Object.keys(host).length, Object.keys(defaults).length);
+  assert.deepEqual(parseSettings({ providerModels: '{"codex":"mini"}' }).providerModels, {
+    codex: "mini",
+  });
+  assert.equal(parseSettings({}).recommendationQuotaThresholdPercent, 5);
+  for (const raw of [
+    { recommendationQuotaThresholdPercent: -1 },
+    { recommendationQuotaThresholdPercent: 101 },
+    { recommendationQuotaThresholdPercent: 2.5 },
+    { pollIntervalMinutes: 1 },
+    { pollIntervalMinutes: 61 },
+    { autoBoopEnabled: "false" },
+    { activeHoursStart: "24:00" },
+    { providerCustomArgs: { claude: "--args" } },
+  ])
+    assert.throws(() => parseSettings(raw));
+});
+
+test("Only the reading account gets live quota. History is scoped, in seconds, and expires", () => {
+  const listResult = parseAccountListJson(
+    JSON.stringify({
+      ok: true,
+      result: {
+        codex: {
+          accounts: [
+            { id: "a", workspaceAccountId: "verified-workspace" },
+            { id: "b" },
+            { id: "c" },
+          ],
+          activeAccountId: "b",
+        },
+        rateLimits: {
+          codex: {
+            updatedAt: now,
+            usageMetadata: { readingAccount: { accountId: "a" } },
+            session: { usedPercent: 2, resetsAt: now + 600000 },
+            weekly: { usedPercent: 82 },
+          },
+        },
+      },
+    }),
+  );
+  const readings = parseUsageReadingsJson(
+    JSON.stringify({
+      version: 1,
+      series: { "local|codex|b|session": { points: [[now / 1000, 45, now / 1000 + 30]] } },
+    }),
+  );
+  const [a, b, c] = buildProviderSnapshots({
+    provider: "codex",
+    listResult,
+    readings,
+    availableModels: [],
+    nowMs: now,
+    resolveProfileDir: () => undefined,
+  });
+  assert.deepEqual(
+    [
+      a.effectiveRemainingPercent,
+      a.isActiveInOrca,
+      b.fiveHourUsedPercent,
+      b.isActiveInOrca,
+      c.fiveHourUsedPercent,
+    ],
+    [18, false, 45, true, null],
+  );
+  assert.ok(c.readError);
+  assert.equal(a.workspaceAccountId, "verified-workspace");
+  assert.equal(lookupFallbackWindow(readings, "codex", "b", "session", now + 30001), null);
+  assert.equal(parseAccountListJson("not JSON"), null);
+  const pools = parseAntigravityPools(
+    {
+      buckets: [
+        { id: "gemini-5h", usedPercent: 22 },
+        { id: "3p-weekly", usedPercent: 100 },
+      ],
+    },
+    () => null,
+    ["gemini-4", "claude-sonnet"],
+    now,
+  );
+  assert.deepEqual(
+    pools?.map((p) => [p.poolId, p.fiveHourRemainingPercent, p.weeklyRemainingPercent]),
+    [
+      ["gemini", 78, null],
+      ["claude-gpt", null, 0],
+    ],
+  );
+});
+
+test("Antigravity recommends a running zero-use window and ignores cached idle placeholders", () => {
+  const source = now - 60 * 60_000;
+  const [active, running, sleepy] = buildProviderSnapshots({
+    provider: "antigravity",
+    listResult: {
+      providers: {
+        antigravity: {
+          activeAccountId: "active",
+          accounts: [{ id: "active" }, { id: "running" }, { id: "sleepy" }],
+        },
+      },
+      rateLimits: {
+        antigravity: {
+          updatedAt: source,
+          usageMetadata: { readingAccount: { accountId: "active" } },
+          buckets: [{ id: "gemini-5h", usedPercent: 10, resetsAt: now + 10 * 60_000 }],
+        },
+      },
+    },
+    readings: {
+      version: 1,
+      series: {
+        "local|antigravity|running|gemini-5h": { points: [[source / 1000, 0, now / 1000 + 3600]] },
+        "local|antigravity|sleepy|gemini-5h": {
+          points: [[source / 1000, 0, source / 1000 + 17_999]],
+        },
+      },
+    },
+    nowMs: now,
+    availableModels: [],
+    resolveProfileDir: () => undefined,
+    buildModelPools: ({ matchingRateLimit, lookupFallback }) =>
+      parseAntigravityPools(matchingRateLimit, lookupFallback, [], now),
+  }).map(account);
+
+  assert.equal(rankAccount(running, defaults, now).status, "active");
+  assert.equal(shouldBoop(running, defaults, now).reason, "not_idle");
+  assert.equal(sleepy.fiveHourResetsAt, null);
+  assert.equal(rankAccount(sleepy, defaults, now).status, "idle");
+  const { heroes, ranks } = computeProviderHeroes([active, running, sleepy], defaults, now);
+  assert.equal(heroes[0].king?.accountId, "active");
+  assert.equal(heroes[0].next?.accountId, "running");
+  assert.equal(ranks.size, 2);
+});
+
+test("Codex exposes old weekly readings for display only while their reset is still ahead", () => {
+  const inSeconds = now / 1000;
+  const lastRead = inSeconds - 8 * 3600;
+  const reset = inSeconds + 24 * 3600;
+  const [team, expired, fresh] = buildProviderSnapshots({
+    provider: "codex",
+    listResult: {
+      providers: { codex: { accounts: [{ id: "team" }, { id: "expired" }, { id: "fresh" }] } },
+      rateLimits: {},
+    },
+    readings: {
+      version: 1,
+      series: {
+        "local|codex|team|session": { points: [[inSeconds, 1, inSeconds + 3600]] },
+        "local|codex|team|weekly": { points: [[lastRead, 40, reset]] },
+        "local|codex|expired|weekly": { points: [[lastRead, 60, inSeconds - 60]] },
+        "local|codex|fresh|weekly": { points: [[inSeconds, 25, reset]] },
+      },
+    },
+    availableModels: [],
+    nowMs: now,
+    resolveProfileDir: () => undefined,
+  });
+  assert.equal(team.fiveHourRemainingPercent, 99);
+  assert.equal(team.effectiveRemainingPercent, 99);
+  assert.equal(team.weeklyRemainingPercent, null);
+  assert.equal(team.weeklyResetsAt, null);
+  assert.equal(team.readError, undefined);
+  assert.deepEqual(team.lastKnownQuota?.weekly, {
+    remainingPercent: 60,
+    updatedAt: new Date(lastRead * 1000).toISOString(),
+    resetsAt: new Date(reset * 1000).toISOString(),
+  });
+  assert.equal(expired.lastKnownQuota, undefined);
+  assert.equal(expired.weeklyLastResetAt, new Date((inSeconds - 60) * 1000).toISOString());
+  assert.equal(fresh.weeklyRemainingPercent, 75);
+  assert.equal(fresh.lastKnownQuota, undefined);
+});
+
+test("Claude account refresh preserves the source timestamp and honors the weekly freshness limit", () => {
+  const observed = now - 61 * 60_000;
+  const reset = now + 24 * 3600_000;
+  const timings = {
+    updatedAt: observed,
+    session: { usedPercent: 0 },
+    weekly: { usedPercent: 98, resetsAt: reset },
+    usageMetadata: { readingAccount: { accountId: "work" } },
+  };
+  const [work, personal] = buildProviderSnapshots({
+    provider: "claude",
+    listResult: {
+      providers: { claude: { accounts: [{ id: "work" }, { id: "personal" }] } },
+      rateLimits: { claude: timings },
+    },
+    readings: {
+      version: 1,
+      series: { "local|claude|work|weekly": { points: [[observed / 1000, 98, reset / 1000]] } },
+    },
+    availableModels: [],
+    resolveProfileDir: () => undefined,
+    nowMs: now,
+  });
+  assert.equal(work.fetchedAt, new Date(now).toISOString());
+  assert.equal(work.weeklyRemainingPercent, null);
+  assert.equal(work.lastKnownQuota?.weekly?.updatedAt, new Date(observed).toISOString());
+  assert.equal(work.lastKnownQuota?.weekly?.resetsAt, new Date(reset).toISOString());
+  assert.equal(shouldBoop(account(work), defaults, now).reason, "unreadable_quota");
+  assert.equal(personal.lastKnownQuota, undefined);
+});
+
+test("quota probes persist only newer readings for the same provider and account", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "orca-boop-quota-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const target = { provider: "codex", accountId: "team" };
+  const observed = now / 1000;
+  await saveQuotaProbe(target, { weekly: [observed, 40, observed + 3600] }, dir);
+  await saveQuotaProbe(target, { weekly: [observed - 1, 80, observed + 3600] }, dir);
+  await saveQuotaProbe(
+    { ...target, accountId: "personal" },
+    { session: [observed, 20, null] },
+    dir,
+  );
+  const history = parseUsageReadingsJson(await readFile(join(dir, "quota", "codex.json"), "utf8"));
+  assert.equal(lookupFallbackWindow(history, "codex", "team", "weekly", now)?.remainingPercent, 60);
+  assert.equal(lookupFallbackWindow(history, "codex", "personal", "weekly", now), null);
+  assert.equal(lookupFallbackWindow(history, "claude", "team", "weekly", now), null);
+});
+
+test("weekly refresh is due at one hour or reset, with longer backoff after repeated misses", () => {
+  const reset = now + 15 * 60_000;
+  const reading = {
+    weeklyReadAt: new Date(now).toISOString(),
+    weeklyResetsAt: new Date(reset).toISOString(),
+  };
+  assert.equal(quotaRefreshAt(reading), reset);
+  assert.equal(quotaRefreshAt({ ...reading, weeklyResetsAt: null }), now + 60 * 60_000);
+  const firstFailure = quotaAttemptAfter(now, false);
+  assert.equal(quotaRefreshAt(reading, firstFailure), now + 30 * 60_000);
+  const secondFailure = quotaAttemptAfter(firstFailure.retryAt, false, firstFailure);
+  assert.equal(secondFailure.retryAt, firstFailure.retryAt + 120 * 60_000);
+  assert.equal(quotaAttemptAfter(secondFailure.retryAt, true, secondFailure).failures, 0);
+});
+
+test("Antigravity keeps weekly quota in its own pool after the five-hour reading expires", () => {
+  const [snapshot] = buildProviderSnapshots({
+    provider: "antigravity",
+    listResult: { providers: { antigravity: { accounts: [{ id: "a" }] } }, rateLimits: {} },
+    readings: {
+      version: 1,
+      series: {
+        "local|antigravity|a|gemini-5h": { points: [[now / 1000 - 60, 1, now / 1000 - 1]] },
+        "local|antigravity|a|gemini-weekly": { points: [[now / 1000 - 60, 36, now / 1000 + 3600]] },
+        "local|antigravity|a|3p-5h": { points: [[now / 1000 - 60, 0, null]] },
+      },
+    },
+    availableModels: [],
+    nowMs: now,
+    resolveProfileDir: () => undefined,
+    buildModelPools: ({ lookupFallback }) => parseAntigravityPools(null, lookupFallback, [], now),
+  });
+  assert.equal(snapshot.readError, undefined);
+  assert.equal(snapshot.fiveHourRemainingPercent, null);
+  assert.equal(snapshot.effectiveRemainingPercent, 64);
+  assert.equal(snapshot.lastKnownQuota, undefined);
+  assert.equal(isReadableQuota(snapshot), false);
+});
+
+test("Verified Antigravity snapshots survive a switch and reload until each window expires", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop-quota-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const updatedAt = now - 12_345;
+  const list = (
+    activeAccountId: string,
+    readingAccountId: string,
+    usedPercent: number,
+    time = updatedAt,
+  ): RawAccountListResult => ({
+    providers: {
+      antigravity: { accounts: ["a", "b", "c"].map((id) => ({ id })), activeAccountId },
+    },
+    rateLimits: {
+      antigravity: {
+        updatedAt: time,
+        status: "ok",
+        usageMetadata: { readingAccount: { accountId: readingAccountId } },
+        buckets: [
+          { id: "gemini-5h", usedPercent, resetsAt: now + 60_000 },
+          { id: "gemini-weekly", usedPercent: usedPercent + 35, resetsAt: now + 8 * 3600_000 },
+          { id: "3p-5h", usedPercent: 23, resetsAt: now + 90_000 },
+        ],
+      },
+    },
+  });
+  await Promise.all([
+    readAntigravitySnapshots(list("a", "a", 0), dir, now),
+    readAntigravitySnapshots(list("b", "b", 4), dir, now),
+  ]);
+  await readAntigravitySnapshots(list("a", "a", 1, updatedAt - 1000), dir, now);
+  const afterSwitch = list("c", "a", 50, now);
+  const cached = await readAntigravitySnapshots(afterSwitch, dir, now);
+  assert.equal(cached.series["local|antigravity|a|gemini-5h"].points[0][0], updatedAt / 1000);
+  assert.equal(cached.series["local|antigravity|c|gemini-5h"], undefined);
+  const history = {
+    version: 1,
+    series: {
+      "local|antigravity|a|gemini-weekly": {
+        points: [[(updatedAt - 1000) / 1000, 36, null] as [number, number, null]],
+      },
+    },
+  };
+  const read = (time: number) =>
+    buildProviderSnapshots({
+      provider: "antigravity",
+      listResult: { ...afterSwitch, rateLimits: {} },
+      readings: mergeQuotaReadings(history, cached),
+      availableModels: [],
+      nowMs: time,
+      resolveProfileDir: () => undefined,
+      buildModelPools: ({ matchingRateLimit, lookupFallback }) =>
+        parseAntigravityPools(matchingRateLimit, lookupFallback, [], time),
+    });
+  const [a, b, c] = read(now);
+  assert.deepEqual(
+    [a.isActiveInOrca, a.fiveHourRemainingPercent, a.weeklyRemainingPercent],
+    [false, 100, 65],
+  );
+  assert.equal(a.fiveHourResetsAt, new Date(now + 60_000).toISOString());
+  assert.equal(a.modelPools?.[1].fiveHourRemainingPercent, 77);
+  assert.deepEqual([b.fiveHourRemainingPercent, b.weeklyRemainingPercent], [96, 61]);
+  assert.equal(c.fiveHourRemainingPercent, null);
+  assert.equal(read(now + 60_000)[0].fiveHourRemainingPercent, null);
+  const [expired] = read(updatedAt + 6 * 3600_000 + 1);
+  assert.equal(expired.weeklyRemainingPercent, null);
+  assert.deepEqual(expired.lastKnownQuota?.weekly, {
+    remainingPercent: 65,
+    updatedAt: new Date(updatedAt).toISOString(),
+    resetsAt: new Date(now + 8 * 3600_000).toISOString(),
+  });
+  assert.equal(shouldBoop(account(expired), defaults, now).reason, "read_error");
+});
+
+test("Antigravity displays stale quota from one account and pool while live quota is unavailable", () => {
+  const time = now / 1000;
+  const read = (rateLimits: RawAccountListResult["rateLimits"] = {}) =>
+    buildProviderSnapshots({
+      provider: "antigravity",
+      listResult: {
+        providers: { antigravity: { accounts: ["a", "b", "c", "d"].map((id) => ({ id })) } },
+        rateLimits,
+      },
+      readings: {
+        version: 1,
+        series: {
+          "local|antigravity|a|gemini-5h": {
+            points: [
+              [time - 60, 100, time - 1],
+              [time - 120, 10, time - 1],
+              [time + 180, 50, null],
+            ],
+          },
+          "local|antigravity|a|gemini-weekly": {
+            points: [[time - 420 * 60, 36, time + 3600]],
+          },
+          "local|antigravity|b|3p-5h": { points: [[time - 60, 75, time - 1]] },
+          "local|antigravity|c|gemini-weekly": { points: [[time - 60, 23, time - 1]] },
+          "local|antigravity|c|3p-5h": { points: [[time - 60, 90, time - 1]] },
+          "local|codex|d|gemini-weekly": { points: [[time - 60, 21, time - 1]] },
+        },
+      },
+      availableModels: [],
+      nowMs: now,
+      resolveProfileDir: () => undefined,
+      buildModelPools: ({ matchingRateLimit, lookupFallback }) =>
+        parseAntigravityPools(matchingRateLimit, lookupFallback, [], now),
+    });
+
+  const [stale, thirdParty, geminiOnly, missing] = read();
+  assert.deepEqual(stale.lastKnownQuota, {
+    poolLabel: "Gemini",
+    fiveHour: { remainingPercent: 0, updatedAt: at(-1) },
+    weekly: { remainingPercent: 64, updatedAt: at(-420), resetsAt: at(60) },
+  });
+  assert.equal(thirdParty.lastKnownQuota?.poolLabel, "Claude / GPT");
+  assert.equal(thirdParty.lastKnownQuota?.fiveHour?.remainingPercent, 25);
+  assert.equal(geminiOnly.lastKnownQuota?.poolLabel, "Gemini");
+  assert.equal(geminiOnly.lastKnownQuota?.weekly?.remainingPercent, 77);
+  assert.equal(geminiOnly.lastKnownQuota?.fiveHour, undefined);
+  assert.equal(missing.lastKnownQuota, undefined);
+  assert.equal(stale.readError, "No fresh quota reading available");
+  assert.deepEqual(
+    [
+      stale.fiveHourUsedPercent,
+      stale.fiveHourRemainingPercent,
+      stale.fiveHourResetsAt,
+      stale.weeklyUsedPercent,
+      stale.weeklyRemainingPercent,
+      stale.weeklyResetsAt,
+      stale.effectiveRemainingPercent,
+    ],
+    [null, null, null, null, null, null, null],
+  );
+  assert.equal(stale.modelPools, undefined);
+  assert.equal(isReadableQuota(stale), false);
+  assert.equal(shouldBoop(account(stale), defaults, now).reason, "read_error");
+  assert.equal(rankAccount(account(stale), defaults, now).status, "unreadable");
+
+  const [fresh, other] = read({
+    antigravity: {
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: "a" } },
+      buckets: [
+        { id: "gemini-5h", usedPercent: 12, resetsAt: now + 60_000 },
+        { id: "gemini-weekly", usedPercent: 14, resetsAt: now + 3_600_000 },
+      ],
+    },
+  });
+  assert.equal(fresh.lastKnownQuota, undefined);
+  assert.equal(fresh.readError, undefined);
+  assert.equal(fresh.effectiveRemainingPercent, 86);
+  assert.equal(isReadableQuota(fresh), true);
+  assert.deepEqual(other.lastKnownQuota, thirdParty.lastKnownQuota);
+});
+
+test("OS schedule uses quoted paths, removes only its entry and never overwrites unreadable crontabs", async () => {
+  const opts = {
+    scriptPath: "/dir with spaces/a&b.mjs",
+    nodePath: "/bin/node",
+    enabled: true,
+    intervalMinutes: 10,
+    logPath: "/tmp/boop.log",
+  };
+  const line = buildCronLine(opts);
+  const existing = "0 0 * * * run # orca-boop-other\n";
+  assert.equal(updateCrontab(updateCrontab(existing, line), null), existing);
+  assert.match(buildLaunchdPlist(opts), /a&amp;b/);
+  assert.match(buildWindowsTaskArgs({ ...opts, wake: true }).args.join(" "), /WakeToRun/);
+  const calls: string[] = [];
+  const result = await syncOsSchedule(opts, {
+    platform: "linux",
+    async run(_, args) {
+      calls.push(args[0]);
+      throw new Error("permission denied");
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, ["-l"]);
+});
+
+test("worker RPC persists view and metadata, blocks duplicate boops, and refreshes after switch", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "orca-boop-test-"));
+  const old = process.env.ORCA_BOOP_STATE_DIR;
+  process.env.ORCA_BOOP_STATE_DIR = dir;
+  t.after(async () => {
+    await deactivate();
+    if (old) process.env.ORCA_BOOP_STATE_DIR = old;
+    else delete process.env.ORCA_BOOP_STATE_DIR;
+    await rm(dir, { recursive: true, force: true });
+  });
+  for (const provider of [antigravity, claude, codex]) {
+    t.mock.method(provider, "isInstalled", async () => provider === claude);
+    if (provider !== claude) {
+      t.mock.method(provider, "fetchAccounts", async () => []);
+      t.mock.method(provider, "listAvailableModels", async () => []);
+    }
+  }
+  let switched = false;
+  let failFetch = false;
+  const send = t.mock.method(
+    claude,
+    "sendBoop",
+    async (_account: unknown, _options: { model?: string }) => ({ status: "booped" }),
+  );
+  t.mock.method(claude, "fetchAccounts", async () => {
+    if (failFetch) throw Error("Orca temporarily unavailable");
+    return [
+      account({
+        profileDir: "private",
+        workspaceAccountId: "private-workspace",
+        readError: undefined,
+        availableModels: ["haiku"],
+        fiveHourUsedPercent: 0,
+        fiveHourResetsAt: null,
+        isActiveInOrca: switched,
+      }),
+    ];
+  });
+  t.mock.method(claude, "listAvailableModels", async () => ["haiku"]);
+  t.mock.method(claude, "switchAccount", async () => {
+    switched = true;
+    return { ok: true };
+  });
+  let request!: (action: Action) => Promise<PanelState>;
+  const writes: Record<string, unknown> = {};
+  const noop = () => ({ dispose() {} });
+  await withDiskLock(dir, async () => {
+    await activate({
+      host: { call: async () => ({}) },
+      events: { on: noop },
+      commands: { register: noop },
+      storage: { get: async () => undefined, set: async () => {} },
+      settings: {
+        set: async (k: string, v: unknown) => {
+          writes[k] = v;
+        },
+        get: async () => ({ autoBoopEnabled: false }),
+        onDidChange: noop,
+      },
+      panels: {
+        handle(_: string, fn: typeof request) {
+          request = fn;
+          return noop();
+        },
+        post: noop,
+      },
+      log: noop,
+    } as unknown as OrcaWorkerApi);
+    assert.equal((await request({ type: "state" })).accounts.length, 1);
+    failFetch = true;
+    const degraded = await request({ type: "refresh" });
+    assert.equal(degraded.accounts.length, 1);
+    assert.ok(degraded.accounts[0].readError && degraded.accountLoadError);
+    failFetch = false;
+    assert.equal((await request({ type: "refresh" })).accountLoadError, undefined);
+  });
+  const key = "claude:a";
+  const state = await request({ type: "refresh" });
+  assert.deepEqual(state, JSON.parse(JSON.stringify(state)));
+  assert.equal(state.accounts[0].workspaceAccountId, undefined);
+  assert.equal(state.accounts[0].profileDir, undefined);
+  await request({ type: "view", view: { ...defaultView, search: "alpha" } });
+  await request({ type: "meta", key, patch: { isShared: true } });
+  assert.equal(send.mock.calls.length, 0);
+  await request({
+    type: "settings",
+    patch: {
+      recommendationQuotaThresholdPercent: 12,
+      providerModels: { claude: "gone" },
+      providerCustomArgs: { claude: ["--max-turns", "1"] },
+    },
+  });
+  assert.equal(writes.providerModels, '{"claude":"gone"}');
+  assert.equal(writes.providerCustomArgs, '{"claude":["--max-turns","1"]}');
+  assert.equal(writes.recommendationQuotaThresholdPercent, 12);
+  assert.equal(
+    JSON.parse(await readFile(join(dir, "settings.json"), "utf8"))
+      .recommendationQuotaThresholdPercent,
+    12,
+  );
+  await Promise.all([request({ type: "boopAll" }), request({ type: "boopAll" })]);
+  assert.equal(send.mock.calls.length, 1);
+  assert.equal(send.mock.calls[0].arguments[1].model, undefined);
+  assert.ok(
+    (await request({ type: "state" })).activity.some((a) => a.message.includes("unavailable")),
+  );
+  await request({ type: "settings", patch: { providerModels: { claude: "haiku" } } });
+  await request({ type: "boop", key, force: true });
+  assert.equal(send.mock.calls[1].arguments[1].model, "haiku");
+  const after = await request({ type: "switch", key });
+  assert.ok(after.accounts[0].isActiveInOrca && after.accounts[0].isShared);
+  assert.equal(
+    JSON.parse(await readFile(join(dir, "state.json"), "utf8")).uiViewState.search,
+    "alpha",
+  );
+});
+test("disk lock recovers immediately after its owner exits and respects a live owner", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop-lock-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lock = join(dir, "boop.lock");
+  const deadPid = Number(
+    execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }),
+  );
+  await writeFile(lock, JSON.stringify({ token: "orphan", pid: deadPid }));
+  assert.equal(await withDiskLock(dir, async () => "recovered", { timeoutMs: 1000 }), "recovered");
+  const live = JSON.stringify({ token: "live", pid: process.pid });
+  await writeFile(lock, live);
+  await assert.rejects(
+    withDiskLock(dir, async () => assert.fail("Entered a live lock"), { timeoutMs: 5, pollMs: 1 }),
+    /Timed out waiting for lock/,
+  );
+  assert.equal(await readFile(lock, "utf8"), live);
+});
+
+test("worker and runner serialize disk writes and recover after a rejected operation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop-lock-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sequence: number[] = [];
+  const serialize = createSerializer();
+  await assert.rejects(
+    serialize(async () => {
+      throw Error("test");
+    }),
+  );
+  await serialize(() =>
+    Promise.all(
+      [1, 2].map((n) =>
+        withDiskLock(
+          dir,
+          async () => {
+            sequence.push(n);
+            await new Promise((r) => setTimeout(r, 10));
+            sequence.push(n);
+          },
+          { pollMs: 1 },
+        ),
+      ),
+    ),
+  );
+  assert.equal(sequence[0], sequence[1]);
+  assert.equal(sequence[2], sequence[3]);
+  let log: PanelState["activity"] = [];
+  for (let n = 0; n < 21; n++) log = appendActivity(log, String(n), "info", n);
+  assert.equal(log.length, 20);
+  assert.equal(log[0].message, "1");
+});

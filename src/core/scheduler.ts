@@ -1,0 +1,245 @@
+import { type Account, accountKey } from "../shared/protocol";
+import type { Settings } from "../shared/settings";
+import { IDLE_RESET_THRESHOLD_MS, isWithinActiveHours, parseMs } from "./guard";
+
+// Node.js setTimeout clamps delays above 2^31 - 1 ms (~24.8 days).
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+export type DueOutcome = "done" | "retry" | "deferred";
+
+export type ResetTarget = {
+  key: string;
+  targetIso: string;
+  fireAt: number;
+};
+
+export type SchedulerDeps = {
+  now?: () => number;
+  setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => unknown;
+  clearIntervalFn?: (handle: unknown) => void;
+  onDue: (
+    target: ResetTarget,
+    context: { isRetry: boolean; inActiveHours: boolean },
+  ) => Promise<DueOutcome>;
+  onPoll: (context: { reason: "poll" | "wake"; inActiveHours: boolean }) => Promise<void>;
+};
+
+export function computeNextTargets(
+  accounts: Account[],
+  settings: Settings,
+  now: number,
+): ResetTarget[] {
+  const bufferMs = settings.postResetBufferMinutes * 60_000;
+  const targets: ResetTarget[] = [];
+
+  for (const account of accounts) {
+    if (account.excludedFromAutoBoop || account.readError) continue;
+
+    const candidates: { iso: string; fireAt: number }[] = [];
+    const fiveMs = parseMs(account.fiveHourResetsAt);
+    // Ignore shifting idle placeholders (>= 4h 59m); fallback polling handles idle accounts.
+    if (
+      fiveMs !== null &&
+      fiveMs > now &&
+      fiveMs - now < IDLE_RESET_THRESHOLD_MS &&
+      account.fiveHourResetsAt
+    ) {
+      candidates.push({ iso: account.fiveHourResetsAt, fireAt: fiveMs + bufferMs });
+    }
+
+    const weeklyMs = parseMs(account.weeklyResetsAt);
+    if (
+      weeklyMs !== null &&
+      weeklyMs > now &&
+      account.weeklyResetsAt &&
+      account.weeklyRemainingPercent !== null &&
+      account.weeklyRemainingPercent <= settings.autoBoopMinWeeklyPercent
+    ) {
+      candidates.push({ iso: account.weeklyResetsAt, fireAt: weeklyMs + bufferMs });
+    }
+
+    if (candidates.length === 0) continue;
+    candidates.sort((a, b) => a.fireAt - b.fireAt);
+    const earliest = candidates[0];
+    targets.push({ key: accountKey(account), targetIso: earliest.iso, fireAt: earliest.fireAt });
+  }
+
+  return targets.sort((a, b) => a.fireAt - b.fireAt);
+}
+
+export class DynamicScheduler {
+  private readonly now: () => number;
+  private readonly setTimeoutFn: (fn: () => void, ms: number) => unknown;
+  private readonly clearTimeoutFn: (handle: unknown) => void;
+  private readonly setIntervalFn: (fn: () => void, ms: number) => unknown;
+  private readonly clearIntervalFn: (handle: unknown) => void;
+  private readonly onDue: SchedulerDeps["onDue"];
+  private readonly onPoll: SchedulerDeps["onPoll"];
+
+  private settings: Settings;
+  private accounts: Account[] = [];
+  private timers = new Map<string, unknown>();
+  private pending = new Map<string, ResetTarget>();
+  private pollHandle: unknown = null;
+  private retries = new Map<string, ResetTarget>();
+  private lastCheckAt: number;
+  private stopped = false;
+
+  constructor(settings: Settings, deps: SchedulerDeps, initialLastCheckAt?: number) {
+    this.settings = settings;
+    this.now = deps.now ?? (() => Date.now());
+    this.setTimeoutFn = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeoutFn =
+      deps.clearTimeoutFn ?? ((handle) => clearTimeout(handle as NodeJS.Timeout));
+    this.setIntervalFn = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
+    this.clearIntervalFn =
+      deps.clearIntervalFn ?? ((handle) => clearInterval(handle as NodeJS.Timeout));
+    this.onDue = deps.onDue;
+    this.onPoll = deps.onPoll;
+    this.lastCheckAt = initialLastCheckAt ?? this.now();
+  }
+
+  update(settings: Settings, accounts: Account[]): void {
+    const changePoll =
+      this.pollHandle === null ||
+      settings.pollIntervalMinutes !== this.settings.pollIntervalMinutes;
+    this.settings = settings;
+    this.accounts = accounts;
+    if (this.stopped) return;
+    if (changePoll) this.armPoll();
+    this.armTargets();
+  }
+
+  awaitingVerification(key: string) {
+    const target = this.pending.get(key);
+    const now = this.now();
+    return (
+      this.retries.has(key) ||
+      (!!target && target.fireAt > now && Date.parse(target.targetIso) <= now)
+    );
+  }
+
+  markChecked(at = this.now()): void {
+    this.lastCheckAt = at;
+  }
+
+  async onWakeEvent(): Promise<boolean> {
+    if (this.stopped) return false;
+    const now = this.now();
+    const pollMs = this.settings.pollIntervalMinutes * 60_000;
+    if (now - this.lastCheckAt < pollMs) return false;
+    this.lastCheckAt = now;
+    await this.onPoll({
+      reason: "wake",
+      inActiveHours: isWithinActiveHours(
+        now,
+        this.settings.activeHoursStart,
+        this.settings.activeHoursEnd,
+      ),
+    });
+    return true;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearTargets();
+    if (this.pollHandle !== null) {
+      this.clearIntervalFn(this.pollHandle);
+      this.pollHandle = null;
+    }
+  }
+
+  private armPoll(): void {
+    if (this.pollHandle !== null) {
+      this.clearIntervalFn(this.pollHandle);
+      this.pollHandle = null;
+    }
+    const pollMs = this.settings.pollIntervalMinutes * 60_000;
+    this.pollHandle = this.setIntervalFn(() => {
+      if (this.stopped) return;
+      const now = this.now();
+      this.lastCheckAt = now;
+      void this.onPoll({
+        reason: "poll",
+        inActiveHours: isWithinActiveHours(
+          now,
+          this.settings.activeHoursStart,
+          this.settings.activeHoursEnd,
+        ),
+      });
+    }, pollMs);
+  }
+
+  private clearTargets(): void {
+    for (const handle of this.timers.values()) {
+      this.clearTimeoutFn(handle);
+    }
+    this.timers.clear();
+  }
+
+  private armTargets(): void {
+    this.clearTargets();
+    if (!this.settings.autoBoopEnabled) {
+      this.retries.clear();
+      this.pending.clear();
+      return;
+    }
+    const targets = computeNextTargets(this.accounts, this.settings, this.now());
+    // A poll inside the post-reset buffer must not cancel the pending verification.
+    const now = this.now();
+    for (const [key, target] of this.pending) {
+      if (Date.parse(target.targetIso) > now || target.fireAt <= now) this.pending.delete(key);
+    }
+    for (const target of targets)
+      if (!this.pending.has(target.key)) this.pending.set(target.key, target);
+    for (const target of this.pending.values())
+      if (!this.retries.has(target.key)) this.scheduleTarget(target, false);
+    for (const retry of this.retries.values()) this.scheduleTarget(retry, true);
+  }
+
+  private scheduleTarget(target: ResetTarget, isRetry: boolean): void {
+    const existing = this.timers.get(target.key);
+    if (existing !== undefined) this.clearTimeoutFn(existing);
+
+    const delay = Math.max(0, target.fireAt - this.now());
+    if (delay > MAX_TIMEOUT_MS) {
+      // Re-arm chunked delay so long weekly resets never overflow 32-bit timer limits.
+      const handle = this.setTimeoutFn(() => {
+        if (!this.stopped) this.scheduleTarget(target, isRetry);
+      }, MAX_TIMEOUT_MS);
+      this.timers.set(target.key, handle);
+      return;
+    }
+
+    const handle = this.setTimeoutFn(() => {
+      this.timers.delete(target.key);
+      this.pending.delete(target.key);
+      if (this.stopped) return;
+      void this.fireTarget(target, isRetry);
+    }, delay);
+    this.timers.set(target.key, handle);
+  }
+
+  private async fireTarget(target: ResetTarget, isRetry: boolean): Promise<void> {
+    const now = this.now();
+    this.lastCheckAt = now;
+    const inActiveHours = isWithinActiveHours(
+      now,
+      this.settings.activeHoursStart,
+      this.settings.activeHoursEnd,
+    );
+    if (isRetry) this.retries.delete(target.key);
+    const outcome = await this.onDue(target, { isRetry, inActiveHours });
+    if (this.stopped) return;
+
+    if (outcome === "retry" && !isRetry) {
+      const retryDelayMs = 2 * 60_000;
+      const retry = { ...target, fireAt: this.now() + retryDelayMs };
+      this.retries.set(target.key, retry);
+      this.scheduleTarget(retry, true);
+      return;
+    }
+  }
+}

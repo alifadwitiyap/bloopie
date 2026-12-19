@@ -1,0 +1,199 @@
+import { type Account, accountKey, type Ranked, type Tier } from "../shared/protocol";
+import type { Settings } from "../shared/settings";
+import { isUnstarted, parseMs, WEEKLY_URGENT_MS } from "./guard";
+
+export const LOW_QUOTA_PERCENT = 20;
+
+export const TIER_ORDER: Record<Tier, number> = {
+  "1A": 0,
+  "1B": 1,
+  "2": 2,
+  "3A": 3,
+  "3B": 4,
+  "4": 5,
+};
+
+export const TIER_LABELS: Record<Tier, string> = {
+  "1A": "🔥 5h Reset Bentar Lagi",
+  "1B": "⏳ Weekly Mau Reset",
+  "2": "🤝 Shared · Habiskan Duluan",
+  "3A": "🟢 Active",
+  "3B": "⚠️ Weekly Low",
+  "4": "Idle / Unavailable",
+};
+
+const STATUS_ORDER: Record<Ranked["status"], number> = {
+  idle: 0,
+  needs_check: 1,
+  unreadable: 2,
+  limit: 3,
+  active: 4,
+};
+
+function finiteOrNull(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function computeEffectiveRemaining(
+  fiveHourRemaining: number | null | undefined,
+  weeklyRemaining: number | null | undefined,
+): number | null {
+  const five = finiteOrNull(fiveHourRemaining);
+  const weekly = finiteOrNull(weeklyRemaining);
+  if (five !== null && weekly !== null) return Math.min(five, weekly);
+  return five ?? weekly;
+}
+
+export function rankAccount(account: Account, settings: Settings, now: number): Ranked {
+  const fiveHourRemainingPercent = finiteOrNull(account.fiveHourRemainingPercent);
+  const weeklyRemainingPercent = finiteOrNull(account.weeklyRemainingPercent);
+  const effectiveRemainingPercent = computeEffectiveRemaining(
+    fiveHourRemainingPercent,
+    weeklyRemainingPercent,
+  );
+  const normalized: Account = {
+    ...account,
+    fiveHourRemainingPercent,
+    weeklyRemainingPercent,
+    effectiveRemainingPercent,
+  };
+
+  const hasAnyMetric =
+    finiteOrNull(account.fiveHourUsedPercent) !== null ||
+    fiveHourRemainingPercent !== null ||
+    parseMs(account.fiveHourResetsAt) !== null ||
+    weeklyRemainingPercent !== null;
+
+  if (account.readError || !hasAnyMetric) {
+    return { ...normalized, tier: "4", status: "unreadable" };
+  }
+  if (account.needsCheck) {
+    return { ...normalized, tier: "4", status: "needs_check" };
+  }
+  if (
+    fiveHourRemainingPercent === 0 ||
+    weeklyRemainingPercent === 0 ||
+    effectiveRemainingPercent === 0
+  ) {
+    return { ...normalized, tier: "4", status: "limit" };
+  }
+  if (isUnstarted(normalized, now)) {
+    return { ...normalized, tier: "4", status: "idle" };
+  }
+  if (effectiveRemainingPercent === null) {
+    return { ...normalized, tier: "4", status: "unreadable" };
+  }
+
+  const fiveHourResetMs = parseMs(normalized.fiveHourResetsAt);
+  const fiveHourResetsIn = fiveHourResetMs === null ? null : fiveHourResetMs - now;
+  const weeklyResetMs = parseMs(normalized.weeklyResetsAt);
+  const weeklyResetsIn = weeklyResetMs === null ? null : weeklyResetMs - now;
+
+  if (
+    weeklyRemainingPercent !== null &&
+    weeklyRemainingPercent > 0 &&
+    fiveHourResetsIn !== null &&
+    fiveHourResetsIn >= 0 &&
+    fiveHourResetsIn <= settings.urgentResetMinutes * 60_000 &&
+    effectiveRemainingPercent >= settings.urgentMinRemainingPercent
+  ) {
+    return { ...normalized, tier: "1A", status: "active" };
+  }
+
+  if (
+    weeklyResetsIn !== null &&
+    weeklyResetsIn >= 0 &&
+    weeklyResetsIn <= settings.weeklyUrgentHours * 3_600_000 &&
+    weeklyRemainingPercent !== null &&
+    weeklyRemainingPercent >= settings.weeklyUrgentMinRemainingPercent
+  ) {
+    return { ...normalized, tier: "1B", status: "active" };
+  }
+
+  if (normalized.isShared) {
+    return { ...normalized, tier: "2", status: "active" };
+  }
+
+  if (
+    weeklyRemainingPercent !== null &&
+    weeklyRemainingPercent <= settings.weeklyLowThresholdPercent &&
+    (weeklyResetsIn === null || weeklyResetsIn > WEEKLY_URGENT_MS)
+  ) {
+    return { ...normalized, tier: "3B", status: "active" };
+  }
+
+  return { ...normalized, tier: "3A", status: "active" };
+}
+
+function cmpAscNullLast(a: number | null, b: number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a - b;
+}
+
+function cmpDescNullLast(a: number | null, b: number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b - a;
+}
+
+export function compareRanked(a: Ranked, b: Ranked, now: number): number {
+  const tierDiff = TIER_ORDER[a.tier] - TIER_ORDER[b.tier];
+  if (tierDiff !== 0) return tierDiff;
+
+  const a5h = parseMs(a.fiveHourResetsAt);
+  const b5h = parseMs(b.fiveHourResetsAt);
+  const a5hIn = a5h === null ? null : a5h - now;
+  const b5hIn = b5h === null ? null : b5h - now;
+  const aWk = parseMs(a.weeklyResetsAt);
+  const bWk = parseMs(b.weeklyResetsAt);
+  const aWkIn = aWk === null ? null : aWk - now;
+  const bWkIn = bWk === null ? null : bWk - now;
+
+  let diff = 0;
+  switch (a.tier) {
+    case "1A":
+      diff =
+        cmpAscNullLast(a5hIn, b5hIn) ||
+        cmpDescNullLast(a.effectiveRemainingPercent, b.effectiveRemainingPercent) ||
+        (a.isShared === b.isShared ? 0 : a.isShared ? -1 : 1);
+      break;
+    case "1B":
+      diff =
+        cmpAscNullLast(aWkIn, bWkIn) ||
+        cmpDescNullLast(a.weeklyRemainingPercent, b.weeklyRemainingPercent);
+      break;
+    case "2":
+    case "3A":
+      diff =
+        cmpAscNullLast(a5hIn, b5hIn) ||
+        cmpDescNullLast(a.effectiveRemainingPercent, b.effectiveRemainingPercent);
+      break;
+    case "3B":
+      diff =
+        cmpDescNullLast(a.weeklyRemainingPercent, b.weeklyRemainingPercent) ||
+        cmpAscNullLast(a5hIn, b5hIn);
+      break;
+    case "4":
+      diff = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
+      break;
+  }
+
+  return diff || accountKey(a).localeCompare(accountKey(b));
+}
+
+export function rankAccounts(accounts: Account[], settings: Settings, now: number): Ranked[] {
+  return accounts
+    .map((a) => rankAccount(a, settings, now))
+    .sort((a, b) => compareRanked(a, b, now));
+}
+
+export function hasRecommendationQuota(account: Ranked, settings: Settings): boolean {
+  return (
+    account.tier !== "4" &&
+    account.effectiveRemainingPercent !== null &&
+    account.effectiveRemainingPercent > settings.recommendationQuotaThresholdPercent
+  );
+}

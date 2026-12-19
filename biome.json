@@ -1,0 +1,14 @@
+{
+  "files": {
+    "includes": ["src/**", "tests/**", "scripts/**", "*.json", "!package-lock.json"]
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  }
+}

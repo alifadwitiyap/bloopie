@@ -1,0 +1,259 @@
+@import "tailwindcss" source("./");
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+
+  /* Orca Boop v2 flat marine tokens (light) */
+  --ob-bg: #f1f7f8;
+  --ob-card: #ffffff;
+  --ob-muted: #e4eff1;
+  --ob-ink: #102c39;
+  --ob-secondary: #496371;
+  --ob-line: #cadde1;
+  --ob-brand: #006e68;
+  --ob-on-brand: #ffffff;
+  --ob-gold: #8c5100;
+  --ob-danger: #b52b3a;
+
+  --ob-pad: 14px;
+  --ob-gap: 12px;
+  --ob-radius: 16px;
+  --ob-control: 10px;
+  --ob-shadow: none;
+
+  /* Host fallback aliases */
+  --fallback-primary: var(--ob-brand);
+  --fallback-primary-foreground: var(--ob-on-brand);
+  --fallback-accent: var(--boop-teal-soft);
+  --fallback-accent-foreground: var(--ob-brand);
+  --fallback-background: var(--ob-bg);
+  --fallback-foreground: var(--ob-ink);
+  --fallback-card: var(--ob-card);
+  --fallback-card-foreground: var(--ob-ink);
+  --fallback-muted: var(--ob-muted);
+  --fallback-muted-foreground: var(--ob-secondary);
+  --fallback-border: var(--ob-line);
+
+  /* Semantic status aliases (light) */
+  --boop-teal: var(--ob-brand);
+  --boop-teal-hover: #005752;
+  --boop-teal-fg: var(--ob-on-brand);
+  --boop-teal-soft: color-mix(in oklab, var(--ob-brand) 11%, transparent);
+  --boop-teal-ring: color-mix(in oklab, var(--ob-brand) 36%, transparent);
+
+  --boop-ok: #0e6f56;
+  --boop-ok-soft: color-mix(in oklab, #0e6f56 11%, transparent);
+  --boop-warn: var(--ob-gold);
+  --boop-warn-soft: color-mix(in oklab, var(--ob-gold) 12%, transparent);
+  --boop-urgent: #9a4500;
+  --boop-urgent-soft: color-mix(in oklab, #9a4500 12%, transparent);
+  --boop-danger: var(--ob-danger);
+  --boop-danger-soft: color-mix(in oklab, var(--ob-danger) 11%, transparent);
+
+  --ease-ui: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* Orca Boop v2 flat marine tokens (dark) */
+  --ob-bg: #09161f;
+  --ob-card: #112532;
+  --ob-muted: #1b3443;
+  --ob-ink: #effaff;
+  --ob-secondary: #afc8d5;
+  --ob-line: #2d4858;
+  --ob-brand: #5eead4;
+  --ob-on-brand: #062d30;
+  --ob-gold: #ffca67;
+  --ob-danger: #ff91a0;
+
+  /* Semantic status aliases (dark) */
+  --boop-teal: var(--ob-brand);
+  --boop-teal-hover: #7df0df;
+  --boop-teal-fg: var(--ob-on-brand);
+  --boop-teal-soft: color-mix(in oklab, var(--ob-brand) 14%, transparent);
+  --boop-teal-ring: color-mix(in oklab, var(--ob-brand) 38%, transparent);
+
+  --boop-ok: #5eead4;
+  --boop-ok-soft: color-mix(in oklab, #5eead4 14%, transparent);
+  --boop-warn: var(--ob-gold);
+  --boop-warn-soft: color-mix(in oklab, var(--ob-gold) 14%, transparent);
+  --boop-urgent: #ffba6b;
+  --boop-urgent-soft: color-mix(in oklab, #ffba6b 15%, transparent);
+  --boop-danger: var(--ob-danger);
+  --boop-danger-soft: color-mix(in oklab, var(--ob-danger) 14%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    color-scheme: dark;
+
+    --ob-bg: #09161f;
+    --ob-card: #112532;
+    --ob-muted: #1b3443;
+    --ob-ink: #effaff;
+    --ob-secondary: #afc8d5;
+    --ob-line: #2d4858;
+    --ob-brand: #5eead4;
+    --ob-on-brand: #062d30;
+    --ob-gold: #ffca67;
+    --ob-danger: #ff91a0;
+
+    --boop-teal: var(--ob-brand);
+    --boop-teal-hover: #7df0df;
+    --boop-teal-fg: var(--ob-on-brand);
+    --boop-teal-soft: color-mix(in oklab, var(--ob-brand) 14%, transparent);
+    --boop-teal-ring: color-mix(in oklab, var(--ob-brand) 38%, transparent);
+
+    --boop-ok: #5eead4;
+    --boop-ok-soft: color-mix(in oklab, #5eead4 14%, transparent);
+    --boop-warn: var(--ob-gold);
+    --boop-warn-soft: color-mix(in oklab, var(--ob-gold) 14%, transparent);
+    --boop-urgent: #ffba6b;
+    --boop-urgent-soft: color-mix(in oklab, #ffba6b 15%, transparent);
+    --boop-danger: var(--ob-danger);
+    --boop-danger-soft: color-mix(in oklab, var(--ob-danger) 14%, transparent);
+  }
+}
+
+@theme inline {
+  --color-surface: var(--ob-bg);
+  --color-surface-card: var(--ob-card);
+  --color-surface-muted: var(--ob-muted);
+  --color-ink: var(--ob-ink);
+  --color-ink-card: var(--ob-ink);
+  --color-ink-muted: var(--ob-secondary);
+  --color-line: var(--ob-line);
+  --color-orca-primary: var(--orca-primary, var(--fallback-primary));
+  --color-orca-primary-fg: var(--orca-primary-foreground, var(--fallback-primary-foreground));
+  --color-orca-accent: var(--orca-accent, var(--fallback-accent));
+  --color-orca-accent-fg: var(--orca-accent-foreground, var(--fallback-accent-foreground));
+  --color-brand: var(--boop-teal);
+  --color-brand-hover: var(--boop-teal-hover);
+  --color-brand-fg: var(--boop-teal-fg);
+  --color-brand-soft: var(--boop-teal-soft);
+  --color-brand-ring: var(--boop-teal-ring);
+  --color-gold: var(--ob-gold);
+  --color-ok: var(--boop-ok);
+  --color-ok-soft: var(--boop-ok-soft);
+  --color-warn: var(--boop-warn);
+  --color-warn-soft: var(--boop-warn-soft);
+  --color-urgent: var(--boop-urgent);
+  --color-urgent-soft: var(--boop-urgent-soft);
+  --color-danger: var(--boop-danger);
+  --color-danger-soft: var(--boop-danger-soft);
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    font-variant-numeric: tabular-nums;
+    font-family: var(--orca-font-sans, "Segoe UI", system-ui, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+    background-color: var(--ob-bg);
+    color: var(--ob-ink);
+    overflow-x: hidden;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--ob-line);
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  [role="switch"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ob-brand);
+    outline-offset: 2px;
+  }
+}
+
+.boop-press {
+  transition:
+    transform 140ms var(--ease-ui),
+    opacity 150ms var(--ease-ui);
+}
+
+.boop-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.boop-drawer-enter {
+  transition:
+    transform 220ms var(--ease-drawer),
+    opacity 180ms var(--ease-ui);
+  transform: translateX(0);
+  opacity: 1;
+}
+
+@starting-style {
+  .boop-drawer-enter {
+    transform: translateX(12px);
+    opacity: 0;
+  }
+}
+
+.boop-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ob-line) transparent;
+}
+
+.animate-spin {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boop-press,
+  .boop-drawer-enter {
+    transition-duration: 0.01ms;
+  }
+
+  .boop-press:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+button,
+select {
+  touch-action: manipulation;
+  min-height: 28px;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+dialog .boop-scroll {
+  overscroll-behavior: contain;
+}
+
+html:has(dialog[open]) {
+  overflow: hidden;
+}
+
+article {
+  scroll-margin-top: 88px;
+}
+
+@media (min-width: 600px) {
+  #app {
+    max-width: 560px;
+    margin-inline: auto;
+  }
+  dialog > div > section {
+    max-width: 560px;
+    margin-inline: auto;
+  }
+}

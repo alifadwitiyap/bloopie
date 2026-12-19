@@ -1,0 +1,240 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "id": "orca-boop",
+  "name": "Orca Boop",
+  "version": "1.3.0",
+  "description": "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "main": "dist/main.mjs",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "panels": [
+      {
+        "id": "orca-boop",
+        "title": "Orca Boop",
+        "entry": "dist/panel/index.html",
+
+        "icon": "gauge"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orca-boop.boopAll",
+        "title": "Orca Boop: Boop All Idle Accounts"
+      },
+      {
+        "id": "orca-boop.switchRecommended",
+        "title": "Orca Boop: Switch to Top Recommended Account"
+      },
+      {
+        "id": "orca-boop.refresh",
+        "title": "Orca Boop: Refresh Quotas"
+      },
+      {
+        "id": "orca-boop.toggleAuto",
+        "title": "Orca Boop: Toggle Auto-Boop"
+      },
+      {
+        "id": "orca-boop.syncOsSchedule",
+        "title": "Orca Boop: Sync OS Scheduler"
+      },
+      {
+        "id": "orca-boop.open",
+        "title": "Orca Boop: Open Panel"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "boop",
+        "icon": "gauge",
+        "text": "Boop",
+        "command": "orca-boop.open"
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoBoopEnabled",
+        "title": "Auto boop enabled",
+        "type": "boolean",
+        "default": true,
+        "description": "Master toggle for background dynamic & fallback auto-boop"
+      },
+      {
+        "key": "pollIntervalMinutes",
+        "title": "Poll interval minutes",
+        "type": "integer",
+        "default": 10,
+        "description": "Fallback polling interval (min 2, max 60)",
+        "minimum": 2,
+        "maximum": 60
+      },
+      {
+        "key": "postResetBufferMinutes",
+        "title": "Post reset buffer minutes",
+        "type": "integer",
+        "default": 2,
+        "description": "Delay after resetsAt before dynamic boop fires",
+        "minimum": 0,
+        "maximum": 1440
+      },
+      {
+        "key": "cooldownMinutes",
+        "title": "Cooldown minutes",
+        "type": "integer",
+        "default": 15,
+        "description": "Per-account anti-double-boop cooldown",
+        "minimum": 1,
+        "maximum": 1440
+      },
+      {
+        "key": "activeHoursStart",
+        "title": "Active hours start",
+        "type": "string",
+        "default": "00:00",
+        "description": "Start of allowed auto-boop window (HH:mm local time)"
+      },
+      {
+        "key": "activeHoursEnd",
+        "title": "Active hours end",
+        "type": "string",
+        "default": "23:59",
+        "description": "End of allowed auto-boop window (HH:mm local time)"
+      },
+      {
+        "key": "autoBoopMinWeeklyPercent",
+        "title": "Auto boop min weekly percent",
+        "type": "integer",
+        "default": 5,
+        "description": "Skip auto-boop if weekly remaining is at or below this % (when weekly reset > 24h)",
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "recommendationQuotaThresholdPercent",
+        "title": "Recommendation quota threshold (%)",
+        "type": "integer",
+        "default": 5,
+        "description": "Skip recommendation and Auto-Switch candidates at or below this effective remaining quota",
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "urgentResetMinutes",
+        "title": "Urgent reset minutes",
+        "type": "integer",
+        "default": 45,
+        "description": "Threshold for Tier 1A (5h Urgent Reset override)",
+        "minimum": 1,
+        "maximum": 1440
+      },
+      {
+        "key": "urgentMinRemainingPercent",
+        "title": "Urgent min remaining percent",
+        "type": "integer",
+        "default": 15,
+        "description": "Minimum effective remaining quota for Tier 1A override",
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "weeklyUrgentHours",
+        "title": "Weekly urgent hours",
+        "type": "integer",
+        "default": 24,
+        "description": "Threshold for Tier 1B (Weekly Expiring Soon override)",
+        "minimum": 1,
+        "maximum": 1440
+      },
+      {
+        "key": "weeklyUrgentMinRemainingPercent",
+        "title": "Weekly urgent min remaining percent",
+        "type": "integer",
+        "default": 25,
+        "description": "Minimum weekly remaining quota for Tier 1B override",
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "weeklyLowThresholdPercent",
+        "title": "Weekly low threshold percent",
+        "type": "integer",
+        "default": 10,
+        "description": "Weekly remaining threshold for Tier 3B (⚠️ Weekly Low) demotion",
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "autoSwitchEnabled",
+        "title": "Auto switch enabled",
+        "type": "boolean",
+        "default": false,
+        "description": "Opt-in automatic orca account select when active account hits threshold or is idle"
+      },
+      {
+        "key": "autoSwitchThresholdPercent",
+        "title": "Auto switch threshold percent",
+        "type": "integer",
+        "default": 95,
+        "description": "5h or weekly used % that triggers opt-in Auto-Switch",
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "boopPrompt",
+        "title": "Boop prompt",
+        "type": "string",
+        "default": "ok",
+        "description": "Minimal prompt sent to start a 5h window"
+      },
+      {
+        "key": "providerModels",
+        "title": "Provider models",
+        "type": "string",
+        "default": "{}",
+        "description": "Map of providerId -> selected Orca built-in model ID (default \"auto-lightest\")"
+      },
+      {
+        "key": "providerCustomArgs",
+        "title": "Provider custom args",
+        "type": "string",
+        "default": "{}",
+        "description": "Optional custom CLI model/flag override per provider"
+      },
+      {
+        "key": "silentNotifications",
+        "title": "Silent notifications",
+        "type": "boolean",
+        "default": false,
+        "description": "When false, show 1 summary desktop notification per batch/switch; when true, notify on errors only"
+      }
+    ]
+  },
+  "manifestVersion": 2,
+  "execution": "trusted-worker"
+}
