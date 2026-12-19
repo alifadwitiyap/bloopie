@@ -235,7 +235,7 @@ var orca_plugin_default = {
   id: "boop",
   publisher: "alifadwitiyap",
   name: "Orca Boop",
-  version: "1.4.0",
+  version: "1.4.1",
   description: "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
   license: "MIT",
   icon: "asset/icon.png",

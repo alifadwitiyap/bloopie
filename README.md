@@ -1,30 +1,92 @@
+<div align="center">
+
+<img src="asset/banner.png" alt="Orca Boop banner" width="100%" />
+
 # Orca Boop
 
-![Orca Boop banner](asset/banner.png)
+**Auto-prime idle 5-hour AI usage timers, factor weekly limits, monitor active accounts across providers, and switch accounts natively in Orca.**
 
-Orca Boop keeps provider quotas visible in Orca and chooses the account with the best usable window. It reads five-hour and weekly limits, starts an idle window with one short ping, and can switch accounts through Orca's native account controls.
+`v1.4.0` · `Orca >=1.4.248` · `Node >=20` · `MIT License`
 
-## How it works
+[Features](#features) · [Previews](#previews) · [How It Works](#how-it-works) · [Installation](#installation) · [Commands](#commands) · [Settings](#settings) · [Development](#development)
 
-- **Orca King ranking** scores accounts by effective remaining quota, reset urgency, provider health, and account strategy. The effective quota is the smaller value from the five-hour and weekly windows.
-- **Rolling quota timers** keep the five-hour and weekly reset countdowns visible. Fresh reads update the timer, while stale data stays display-only until Orca reads the account again.
-- **Sleepy Orca** marks an unused five-hour window. A one-token `ok` ping can start that window when the account passes the safety checks.
+</div>
 
-  <img src="asset/sleepy-orca.png" alt="Sleepy Orca mascot" width="128">
+Orca Boop keeps your **Claude**, **Codex**, and **Antigravity** quotas visible right inside Orca's sidebar and status bar. It tracks rolling 5-hour and weekly limits, wakes idle 5-hour windows with a single lightweight ping, ranks your accounts to surface the best usable window, and switches accounts through Orca's native controls.
 
-- **Swimming Now** identifies the account currently selected by Orca. Switch actions use Orca's native account selection and then refresh that account's quota.
+## Features
 
-  <img src="asset/swimming-now.png" alt="Swimming Now mascot" width="128">
+- **Orca King Ranking** — Scores every account by effective remaining quota (`min(5h, weekly)`), reset urgency, provider health, and account strategy so you always know which account to use next.
+- **Rolling 5-Hour & Weekly Timers** — Live countdowns for both 5-hour and weekly reset windows. Fresh reads update timers automatically, while stale readings stay display-only until Orca reads the account again.
+- **Auto-Boop with Safety Guards** — Primes idle 5-hour windows with a minimal one-token `ok` ping only when active hours, cooldown, weekly pace guard, and minimum quota checks pass.
+- **`All` Tab Overview (Drone View)** — Displays a compact card per provider showing only the currently active account (`Swimming Now`), its 5-hour and weekly quota, Orca King readiness (`Riding Orca King` / `Better King`), ready/sleepy counts, and `Next Dive #2` backup.
+- **Per-Provider Account Explorer** — Click any provider tab (`Claude`, `Codex`, `Antigravity`) to inspect its Hero Card and all accounts in that provider with search, status filters (`Sleepy`, `Urgent Reset`, `Shared`, `Weekly Low`, `Active`, `Needs Check`, `Running Dry`), grouping (`Provider`, `Tier`, `Owner`), and sorting (`Priority`, `5h Reset`, `Weekly`, `Effective`).
+- **Native Account Switching** — Switch to the top recommended account manually or via opt-in Auto-Switch using Orca's native account controls, followed by an immediate quota refresh.
+- **Optional OS Scheduler** — Sync background boops with **Windows Task Scheduler**, **macOS `launchd`**, or **Linux `cron`** (disabled by default) so timers stay primed even when Orca is closed.
 
-Antigravity refreshes only the verified active CLI account. The plugin does not rotate vault identities in the background or extract credentials from provider storage.
+## Previews
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="50%">
+      <strong><code>All</code> View — Dark Theme</strong><br /><br />
+      <img src="previews/dark.png" alt="Orca Boop All view dark theme" width="280" />
+    </td>
+    <td align="center" valign="top" width="50%">
+      <strong><code>All</code> View — Light Theme</strong><br /><br />
+      <img src="previews/light.png" alt="Orca Boop All view light theme" width="280" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%">
+      <strong>Provider Detail — Dark Theme</strong><br /><br />
+      <img src="previews/providers.png" alt="Orca Boop provider detail dark theme" width="280" />
+    </td>
+    <td align="center" valign="top" width="50%">
+      <strong>Provider Detail — Light Theme</strong><br /><br />
+      <img src="previews/providers-light.png" alt="Orca Boop provider detail light theme" width="280" />
+    </td>
+  </tr>
+</table>
+
+## How It Works
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="asset/swimming-now.png" alt="Swimming Now mascot" width="112" /><br />
+      <strong>Swimming Now</strong>
+      <p>Marks the account currently active in Orca. Switching accounts delegates to Orca's native account selection and immediately refreshes that account's quota.</p>
+    </td>
+    <td align="center" width="50%">
+      <img src="asset/sleepy-orca.png" alt="Sleepy Orca mascot" width="112" /><br />
+      <strong>Sleepy Orca</strong>
+      <p>Marks an unused 5-hour window. Once the account passes safety checks, a single-token <code>ok</code> ping starts the rolling 5-hour reset timer early.</p>
+    </td>
+  </tr>
+</table>
+
+### Safety & Privacy
+
+- **Active-CLI-only Antigravity reads** — Antigravity refreshes only the verified active CLI account.
+- **No credential extraction** — Orca Boop never rotates vault identities in the background or extracts credentials from provider storage.
+- **Conservative defaults** — Auto-Boop is enabled by default with built-in cooldown and weekly guards; **Auto-Switch** and **OS Scheduling** are strictly opt-in (disabled by default).
 
 ## Installation
 
-After the plugin is listed, install it from **Settings → Plugins** in Orca. The catalog package uses the manifest id `boop` and installs under `alifadwitiyap.boop`.
+> **Requirements:** Orca `>= 1.4.248` (and Node.js `>= 20` for local development).
 
-For local development, clone the repository, build it, then load the folder with Orca CLI.
+### From Orca Plugin Catalog
+
+Once listed in the catalog, install directly from **Settings → Plugins** in Orca. The package uses manifest ID `boop` and installs under `alifadwitiyap.boop`.
+
+### Local Development
+
+Clone the repository, build the bundle, and load it with the Orca CLI:
 
 ```sh
+git clone https://github.com/alifadwitiyap/orca-boop.git
+cd orca-boop
 npm ci
 npm run build
 orca plugin validate .
@@ -32,36 +94,64 @@ orca plugin dev load .
 orca plugin open local.boop --panel boop
 ```
 
-The local plugin needs Orca 1.4.248 or newer. Auto-Boop is enabled by default. Auto-Switch and OS scheduling are disabled by default.
+## Commands
+
+All commands are available from Orca's Command Palette, and clicking the **Boop** status bar item opens the panel directly.
+
+| Command ID | Title | Description |
+| --- | --- | --- |
+| `boop.open` | **Orca Boop: Open Panel** | Opens the Orca Boop sidebar panel. |
+| `boop.boopAll` | **Orca Boop: Boop All Idle Accounts** | Sends a lightweight ping to all eligible idle accounts. |
+| `boop.switchRecommended` | **Orca Boop: Switch to Top Recommended Account** | Switches Orca to the highest-ranked Orca King account. |
+| `boop.refresh` | **Orca Boop: Refresh Quotas** | Re-reads quota snapshots across configured providers. |
+| `boop.toggleAuto` | **Orca Boop: Toggle Auto-Boop** | Quickly enables or pauses background Auto-Boop. |
+| `boop.syncOsSchedule` | **Orca Boop: Sync OS Scheduler** | Syncs the opt-in background schedule with your OS scheduler. |
 
 ## Settings
 
-The table mirrors the settings declared in `orca-plugin.json`.
+All settings mirror the schema declared in [`orca-plugin.json`](orca-plugin.json).
 
-| Setting | Default | Purpose |
-| --- | --- | --- |
-| `autoBoopEnabled` | `true` | Master toggle for background auto-boop. |
-| `pollIntervalMinutes` | `10` | Fallback polling interval, from 2 to 60 minutes. |
-| `postResetBufferMinutes` | `2` | Delay after `resetsAt` before a dynamic boop. |
-| `cooldownMinutes` | `15` | Per-account anti-double-boop cooldown. |
-| `activeHoursStart` | `00:00` | Start of the allowed auto-boop window. |
-| `activeHoursEnd` | `23:59` | End of the allowed auto-boop window. |
-| `autoBoopMinWeeklyPercent` | `5` | Skip auto-boop at or below this weekly remainder when the reset is more than 24 hours away. |
-| `sharedMinRemainingPercent` | `15` | Minimum five-hour remainder for a Shared account to be healthy. |
-| `weeklyPaceGuardThresholdPercent` | `20` | Hold auto-boop below this weekly remainder when at least three days remain. `0` disables it. |
-| `staggeredBoopMinutes` | `0` | Space Personal-account boops within a provider. `0` disables it. |
-| `recommendationQuotaThresholdPercent` | `5` | Exclude recommendation and Auto-Switch candidates at or below this effective remainder. |
-| `urgentResetMinutes` | `45` | Five-hour reset threshold for the urgent ranking tier. |
-| `urgentMinRemainingPercent` | `15` | Minimum effective remainder for the urgent ranking tier. |
-| `weeklyUrgentHours` | `24` | Weekly reset threshold for the urgent ranking tier. |
-| `weeklyUrgentMinRemainingPercent` | `25` | Minimum weekly remainder for the weekly urgent tier. |
-| `weeklyLowThresholdPercent` | `10` | Weekly remainder threshold for low-quota ranking demotion. |
-| `autoSwitchEnabled` | `false` | Opt-in automatic account selection. |
-| `autoSwitchThresholdPercent` | `95` | Five-hour or weekly used percentage that triggers Auto-Switch. |
-| `boopPrompt` | `ok` | Minimal prompt sent to start a five-hour window. |
-| `providerModels` | `{}` | JSON map of provider ids to Orca built-in model ids. |
-| `providerCustomArgs` | `{}` | JSON map of provider ids to optional custom CLI arguments. |
-| `silentNotifications` | `false` | Show one summary notification per batch or switch when false. |
+### Auto-Boop & Scheduling
+
+| Setting | Default | Range / Format | Purpose |
+| --- | --- | --- | --- |
+| `autoBoopEnabled` | `true` | `boolean` | Master toggle for background Auto-Boop. |
+| `pollIntervalMinutes` | `10` | `2–60` | Fallback polling interval in minutes. |
+| `postResetBufferMinutes` | `2` | `0–1440` | Delay after `resetsAt` before triggering a dynamic boop. |
+| `cooldownMinutes` | `15` | `1–1440` | Per-account anti-double-boop cooldown in minutes. |
+| `activeHoursStart` | `"00:00"` | `HH:MM` | Start of the allowed daily Auto-Boop window. |
+| `activeHoursEnd` | `"23:59"` | `HH:MM` | End of the allowed daily Auto-Boop window. |
+| `staggeredBoopMinutes` | `0` | `0–180` | Spacing between Personal-account boops within a provider (`0` disables). |
+
+### Quota Guards & Pacing
+
+| Setting | Default | Range | Purpose |
+| --- | --- | --- | --- |
+| `autoBoopMinWeeklyPercent` | `5` | `0–100` | Skip Auto-Boop at or below this weekly remainder when reset is >24h away. |
+| `sharedMinRemainingPercent` | `15` | `1–50` | Minimum 5-hour remainder for a Shared account to be considered healthy. |
+| `weeklyPaceGuardThresholdPercent` | `20` | `0–50` | Hold Auto-Boop below this weekly remainder when ≥3 days remain (`0` disables). |
+
+### Orca King Ranking Thresholds
+
+| Setting | Default | Range | Purpose |
+| --- | --- | --- | --- |
+| `recommendationQuotaThresholdPercent` | `5` | `0–100` | Exclude recommendation and Auto-Switch candidates at or below this effective remainder. |
+| `urgentResetMinutes` | `45` | `1–1440` | 5-hour reset countdown threshold for the urgent ranking tier. |
+| `urgentMinRemainingPercent` | `15` | `0–100` | Minimum effective remainder required for the 5-hour urgent tier. |
+| `weeklyUrgentHours` | `24` | `1–1440` | Weekly reset countdown threshold for the weekly urgent tier. |
+| `weeklyUrgentMinRemainingPercent` | `25` | `0–100` | Minimum weekly remainder required for the weekly urgent tier. |
+| `weeklyLowThresholdPercent` | `10` | `0–100` | Weekly remainder threshold that demotes an account for low quota. |
+
+### Auto-Switch, Providers & Notifications
+
+| Setting | Default | Format | Purpose |
+| --- | --- | --- | --- |
+| `autoSwitchEnabled` | `false` | `boolean` | Opt-in automatic account selection when quota runs low. |
+| `autoSwitchThresholdPercent` | `95` | `0–100` | 5-hour or weekly used percentage that triggers Auto-Switch. |
+| `boopPrompt` | `"ok"` | `string` | Minimal prompt sent to start an idle 5-hour window. |
+| `providerModels` | `"{}"` | JSON object | Map of provider IDs to Orca built-in model IDs. |
+| `providerCustomArgs` | `"{}"` | JSON object | Map of provider IDs to optional custom CLI arguments. |
+| `silentNotifications` | `false` | `boolean` | When `false`, shows one summary notification per batch or switch. |
 
 ## Development
 
@@ -69,13 +159,15 @@ The table mirrors the settings declared in `orca-plugin.json`.
 npm ci
 npm run build
 npm test
-npx tsc --noEmit
-npx biome check .
+npm run check
 orca plugin validate .
 ```
 
-`dist/` is the built plugin bundle and ships with the release commit. The worker and CLI use Node built-ins at runtime. The test command compiles tests into the ignored `.test-build/` folder and runs Node's built-in test runner.
+- **`dist/`** contains the built plugin bundle and ships with the release commit.
+- **Zero runtime dependencies** — the worker and CLI rely solely on Node.js built-ins at runtime.
+- **Tests** — `npm test` compiles tests into the ignored `.test-build/` directory and runs Node's built-in test runner.
+- **Type & lint check** — `npm run check` runs `tsc --noEmit` and `biome check .`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE) for details.

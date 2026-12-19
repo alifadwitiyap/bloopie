@@ -1,12 +1,7 @@
 import { Check } from "lucide-preact";
 import { accountKey, type Ranked } from "../../shared/protocol";
-import { accountDisplayName, formatPercent, providerDisplayName } from "../format";
-import {
-  formatLocalReset,
-  ProviderIcon,
-  resolveFiveHourTimerLabel,
-  resolveWeeklyDisplay,
-} from "./AccountRow";
+import { accountDisplayName, providerDisplayName } from "../format";
+import { ProviderIcon, resolveFiveHourTimerLabel, resolveWeeklyDisplay } from "./AccountRow";
 
 export interface HeroEntry {
   provider: string;
@@ -16,24 +11,20 @@ export interface HeroEntry {
   readyCount: number;
   sleepyCount: number;
 }
-
 export interface ProviderTabsProps {
   heroes: HeroEntry[];
   providerFilter: string;
   onProvider: (provider: string) => void;
   refreshing: boolean;
 }
-
 export function ProviderTabs({
   heroes,
   providerFilter,
   onProvider,
   refreshing,
 }: ProviderTabsProps) {
-  if (heroes.length === 0) return null;
-
-  const isAllView = providerFilter === "";
-
+  if (!heroes.length) return null;
+  const all = providerFilter === "";
   return (
     <fieldset
       aria-label="Filter by provider"
@@ -41,20 +32,15 @@ export function ProviderTabs({
     >
       <button
         type="button"
-        aria-pressed={isAllView}
+        aria-pressed={all}
         onClick={() => onProvider("")}
-        class={`boop-press inline-flex min-h-[34px] items-center rounded-full border px-[11px] text-[12px] font-semibold ${
-          isAllView
-            ? "border-brand bg-brand-soft text-brand"
-            : "border-line bg-surface-card text-ink-muted hover:text-ink"
-        }`}
+        class={`boop-press inline-flex min-h-[34px] items-center rounded-full border px-[11px] text-[12px] font-semibold ${all ? "border-brand bg-brand-soft text-brand" : "border-line bg-surface-card text-ink-muted hover:text-ink"}`}
       >
         All
       </button>
-
       {heroes.map((entry) => {
-        const selected = !isAllView && entry.provider === providerFilter;
-        const hasBetterPick = Boolean(
+        const selected = !all && entry.provider === providerFilter;
+        const better = Boolean(
           !refreshing &&
             entry.king &&
             (!entry.active || accountKey(entry.king) !== accountKey(entry.active)),
@@ -65,17 +51,13 @@ export function ProviderTabs({
             key={entry.provider}
             type="button"
             aria-pressed={selected}
-            aria-label={`${label}${hasBetterPick ? " (better pick available)" : ""}`}
-            title={hasBetterPick ? `${label}: better pick available` : label}
+            aria-label={`${label}${better ? " (better pick available)" : ""}`}
+            title={label}
             onClick={() => onProvider(selected ? "" : entry.provider)}
-            class={`boop-press relative inline-flex h-[36px] min-w-[36px] items-center justify-center rounded-full border px-[8px] ${
-              selected
-                ? "border-brand bg-brand-soft"
-                : "border-line bg-surface-card hover:border-brand/50"
-            }`}
+            class={`boop-press relative inline-flex h-[36px] min-w-[36px] items-center justify-center rounded-full border px-[8px] ${selected ? "border-brand bg-brand-soft" : "border-line bg-surface-card hover:border-brand/50"}`}
           >
             <ProviderIcon provider={entry.provider} />
-            {hasBetterPick ? (
+            {better ? (
               <span
                 aria-hidden="true"
                 class="absolute right-[2px] top-[2px] h-[7px] w-[7px] rounded-full bg-gold"
@@ -88,6 +70,82 @@ export function ProviderTabs({
   );
 }
 
+function Email({ account }: { account: Ranked }) {
+  const email = account.email ?? accountDisplayName(account);
+  const at = email.indexOf("@");
+  const local = at > 0 ? email.slice(0, at) : email;
+  const domain = at > 0 ? email.slice(at) : "";
+  return (
+    <div class="min-w-0 truncate text-[13px]" title={email}>
+      <span class="font-semibold text-ink">{local}</span>
+      {domain ? <span class="text-[11px] text-ink-muted">{domain}</span> : null}
+    </div>
+  );
+}
+function tone(value: number | null | undefined) {
+  return value !== null && value !== undefined && value < 20
+    ? "bg-danger"
+    : value !== null && value !== undefined && value <= 50
+      ? "bg-gold"
+      : "bg-brand";
+}
+function Quota({
+  account,
+  now,
+  compact = false,
+}: {
+  account: Ranked;
+  now: number;
+  compact?: boolean;
+}) {
+  const five = account.fiveHourRemainingPercent;
+  const weekly = account.weeklyRemainingPercent;
+  const fiveTimer = resolveFiveHourTimerLabel(account, now, true);
+  const weeklyDisplay = resolveWeeklyDisplay(account, now, true);
+  const row = (label: string, value: number | null, timer?: string) => (
+    <div class="flex items-center gap-[6px] tabular-nums">
+      <span class="w-[24px] shrink-0 text-[11px] text-ink-muted">{label}</span>
+      <span class="h-[5px] min-w-0 flex-1 overflow-hidden rounded-full bg-line">
+        <span
+          class={`block h-full rounded-full ${tone(value)}`}
+          style={{ width: `${Math.max(0, Math.min(100, value ?? 0))}%` }}
+        />
+      </span>
+      <b class="w-[32px] text-right text-[11px] text-ink">
+        {value == null ? "--" : `${Math.round(value)}%`}
+      </b>
+      {timer ? (
+        <time class="w-[54px] shrink-0 text-right text-[10px] text-ink-muted">{timer}</time>
+      ) : null}
+    </div>
+  );
+  if (compact)
+    return (
+      <div class="mt-[4px] flex min-w-0 gap-[8px] text-[11px] tabular-nums text-ink-muted">
+        <span>
+          5h <b class="text-ink">{five == null ? "--" : `${Math.round(five)}%`}</b>
+        </span>
+        <span>·</span>
+        <span>
+          Wk <b class="text-ink">{weekly == null ? "--" : `${Math.round(weekly)}%`}</b>
+        </span>
+      </div>
+    );
+  return (
+    <div class="mt-[7px] space-y-[5px]">
+      {row("5h", five, fiveTimer?.kind === "countdown" ? fiveTimer.text : undefined)}
+      {row(
+        "Wk",
+        weekly,
+        weeklyDisplay.kind !== "awaiting" &&
+          "countdown" in weeklyDisplay &&
+          weeklyDisplay.countdown !== "--"
+          ? weeklyDisplay.countdown
+          : undefined,
+      )}
+    </div>
+  );
+}
 export interface HeroCardProps {
   current: HeroEntry;
   now: number;
@@ -96,94 +154,6 @@ export interface HeroCardProps {
   onSwitch: (key: string) => void;
   refreshing: boolean;
 }
-
-function HeroQuotaWindows({ account, now }: { account: Ranked; now: number }) {
-  const hasReadError = Boolean(account.readError) || account.status === "unreadable";
-  const fiveResetTs = account.fiveHourResetsAt ? Date.parse(account.fiveHourResetsAt) : Number.NaN;
-  const fiveResetExpired = Number.isFinite(fiveResetTs) && fiveResetTs <= now;
-  const weeklyResetTs = account.weeklyResetsAt ? Date.parse(account.weeklyResetsAt) : Number.NaN;
-  const weeklyResetExpired = Number.isFinite(weeklyResetTs) && weeklyResetTs <= now;
-  const weeklyOpenAfterSessionReset =
-    (!account.readError || account.readError === "Quota window expired") && weeklyResetTs > now;
-
-  const fiveMayShowFresh = !hasReadError && !fiveResetExpired;
-  const weeklyMayShowFresh = (!hasReadError && !weeklyResetExpired) || weeklyOpenAfterSessionReset;
-
-  const fivePercent = formatPercent(fiveMayShowFresh ? account.fiveHourRemainingPercent : null);
-  const fiveTimer = resolveFiveHourTimerLabel(account, now, fiveMayShowFresh);
-
-  const weeklyDisplay = resolveWeeklyDisplay(account, now, weeklyMayShowFresh);
-
-  return (
-    <div class="mt-[6px] space-y-[4px] text-[12px] leading-[1.3]">
-      <div class="flex items-baseline justify-between gap-x-[8px]">
-        <span class="min-w-0 tabular-nums text-ink">
-          <span class="font-medium text-ink-muted">5h</span>{" "}
-          {fivePercent === "--" ? (
-            <span class="text-ink-muted">unavailable</span>
-          ) : (
-            <span class="font-semibold">{fivePercent} left</span>
-          )}
-        </span>
-        {fiveTimer?.kind === "countdown" && account.fiveHourResetsAt ? (
-          <time
-            dateTime={account.fiveHourResetsAt}
-            title={formatLocalReset(account.fiveHourResetsAt) ?? undefined}
-            class="shrink-0 tabular-nums text-ink-muted"
-          >
-            {fiveTimer.text}
-          </time>
-        ) : fiveTimer?.kind === "idle" ? (
-          <span class="shrink-0 text-ink-muted">{fiveTimer.text}</span>
-        ) : null}
-      </div>
-
-      <div class="flex items-baseline justify-between gap-x-[8px]">
-        <span
-          class="min-w-0 tabular-nums text-ink"
-          title={
-            weeklyDisplay.kind === "awaiting" && weeklyDisplay.localReset
-              ? `Reset passed: ${weeklyDisplay.localReset}`
-              : undefined
-          }
-        >
-          <span class="font-medium text-ink-muted">Weekly</span>{" "}
-          {weeklyDisplay.kind === "fresh" ? (
-            <span class="font-semibold">{weeklyDisplay.percent} left</span>
-          ) : weeklyDisplay.kind === "history" ? (
-            <span class="text-ink-muted">{weeklyDisplay.percent}</span>
-          ) : weeklyDisplay.kind === "awaiting" ? (
-            <span class="text-ink-muted">Awaiting weekly reading</span>
-          ) : (
-            <span class="text-ink-muted">
-              {account.weeklyRemainingPercent === null ? "unverified" : "unavailable"}
-            </span>
-          )}
-        </span>
-        {weeklyDisplay.kind !== "awaiting" &&
-        weeklyDisplay.countdown !== "--" &&
-        weeklyDisplay.resetsAt ? (
-          <time
-            dateTime={weeklyDisplay.resetsAt}
-            title={weeklyDisplay.localReset ?? undefined}
-            class="shrink-0 tabular-nums text-ink-muted"
-          >
-            resets in {weeklyDisplay.countdown}
-          </time>
-        ) : null}
-      </div>
-      {weeklyDisplay.kind === "history" ? (
-        <time
-          dateTime={weeklyDisplay.updatedAt}
-          class="block text-[11px] tabular-nums text-ink-muted"
-        >
-          Last read{weeklyDisplay.lastReadAge ? ` ${weeklyDisplay.lastReadAge} ago` : ""}
-        </time>
-      ) : null}
-    </div>
-  );
-}
-
 export function HeroCard({
   current,
   now,
@@ -192,118 +162,107 @@ export function HeroCard({
   onSwitch,
   refreshing,
 }: HeroCardProps) {
-  const providerName = providerDisplayName(current.provider);
-
-  const activeKey = current.active ? accountKey(current.active) : null;
-  const kingKey = current.king ? accountKey(current.king) : null;
-  const activeWins = Boolean(activeKey && kingKey && activeKey === kingKey);
-  const switchActionId = kingKey ? `switch:${kingKey}` : null;
-  const isSwitching = Boolean(switchActionId && busyAction === switchActionId);
-  const justSwitched = Boolean(switchActionId && doneAction === switchActionId);
-
-  const activeName = current.active ? accountDisplayName(current.active) : null;
-  const kingName = current.king ? accountDisplayName(current.king) : null;
-  const nextName = current.next ? accountDisplayName(current.next) : null;
-  const nextKey = current.next ? accountKey(current.next) : null;
-  const nextIsDistinct = Boolean(nextKey && nextKey !== activeKey && nextKey !== kingKey);
-
+  const active = current.active;
+  const king = current.king;
+  const activeKey = active ? accountKey(active) : null;
+  const kingKey = king ? accountKey(king) : null;
+  const optimal = Boolean(activeKey && kingKey && activeKey === kingKey);
+  const action = kingKey ? `switch:${kingKey}` : null;
+  const switching = action !== null && busyAction === action;
+  const exhausted =
+    !refreshing &&
+    current.readyCount === 0 &&
+    Boolean(active || king) &&
+    [active, king].every((account) => !account || (account.fiveHourRemainingPercent ?? 0) <= 0);
+  const noActive = !active && !!king;
+  if (exhausted)
+    return (
+      <section
+        aria-label="All Orcas Resting"
+        class="rounded-[16px] border border-gold/50 bg-gold/10 p-[14px]"
+      >
+        <h2 class="text-[15px] font-semibold text-gold">All Orcas Resting</h2>
+        <p class="mt-[5px] text-[12px] text-ink-muted">
+          Next ready soon · {current.sleepyCount} sleepy account
+          {current.sleepyCount === 1 ? "" : "s"}
+        </p>
+      </section>
+    );
   return (
     <section
       aria-label="Orca King recommendations"
-      class="rounded-[16px] border border-line bg-surface-card p-[14px]"
+      class="rounded-[16px] border border-line bg-surface-card p-[12px]"
     >
-      <div class="flex min-w-0 items-center gap-[10px]">
-        <div class="shrink-0">
-          <ProviderIcon provider={current.provider} />
-        </div>
-        <h2 class="min-w-0 [overflow-wrap:anywhere] text-[16px] font-semibold leading-[1.2] tracking-tight text-ink">
-          {providerName}
+      <div class="mb-[8px] flex items-center gap-[8px]">
+        <ProviderIcon provider={current.provider} />
+        <h2 class="min-w-0 truncate text-[15px] font-semibold text-ink">
+          {providerDisplayName(current.provider)}
         </h2>
       </div>
-
-      <dl class="mt-[12px] divide-y divide-line border-t border-line">
-        <div class="py-[10px]">
-          <dt class="text-[12px] font-medium text-ink-muted">Swimming Now 🐋</dt>
-          <dd class="mt-[3px] min-w-0">
-            {current.active && activeName ? (
-              <>
-                <div class="truncate text-[13px] font-medium text-ink" title={activeName}>
-                  {activeName}
-                </div>
-                {refreshing ? (
-                  <div class="mt-[4px] text-[12px] text-ink-muted">Refreshing... 🫧</div>
-                ) : (
-                  <HeroQuotaWindows account={current.active} now={now} />
-                )}
-              </>
-            ) : (
-              <span class="text-[13px] text-ink-muted">None active in Orca</span>
-            )}
-          </dd>
+      <div
+        class={`rounded-[12px] border p-[10px] ${optimal ? "border-brand/60 bg-brand-soft/30" : "border-line bg-surface"}`}
+      >
+        <div class="flex items-center gap-[6px] text-[11px] font-semibold text-brand">
+          <span class="h-[7px] w-[7px] rounded-full bg-brand" />
+          {noActive ? "Not Swimming" : "Swimming Now"}
+          {optimal ? (
+            <span class="ml-auto rounded-full bg-gold/20 px-[6px] py-[2px] text-gold">
+              👑 Orca King
+            </span>
+          ) : null}
         </div>
-
-        <div class="border-l-[3px] border-l-gold py-[12px] pl-[10px]">
-          <dt class="text-[12px] font-semibold text-gold">Orca King 👑</dt>
-          <dd class="mt-[3px] min-w-0">
+        {active ? (
+          <>
+            <Email account={active} />
             {refreshing ? (
-              <span class="text-[13px] font-medium text-ink-muted">Refreshing... 🫧</span>
-            ) : current.king && kingName ? (
-              <>
-                <div class="truncate text-[17px] font-bold leading-[1.2] text-ink" title={kingName}>
-                  {kingName}
-                </div>
-                {activeWins ? (
-                  <div class="mt-[4px] text-[12px] text-ink-muted">Same as active</div>
-                ) : (
-                  <HeroQuotaWindows account={current.king} now={now} />
-                )}
-              </>
+              <span class="text-[11px] text-ink-muted">Refreshing…</span>
             ) : (
-              <span class="text-[13px] text-ink-muted">No eligible pick right now</span>
+              <Quota account={active} now={now} />
             )}
-          </dd>
-        </div>
-
-        {current.next || !refreshing ? (
-          <div class="py-[10px]">
-            <dt class="text-[12px] font-medium text-ink-muted">Next Dive #2 🌊</dt>
-            <dd
-              class="mt-[2px] truncate text-[13px] font-medium text-ink"
-              title={refreshing || !nextName ? undefined : nextName}
-            >
-              {refreshing ? "Refreshing... 🫧" : (nextName ?? "No backup pick")}
-            </dd>
-            {!refreshing && current.next ? (
-              <dd class="min-w-0">
-                {current.next.status === "idle" ? (
-                  <div class="mt-[3px] text-[12px] text-ink-muted">Manual backup</div>
-                ) : null}
-                {nextIsDistinct ? <HeroQuotaWindows account={current.next} now={now} /> : null}
-              </dd>
-            ) : null}
+          </>
+        ) : (
+          <span class="text-[12px] text-ink-muted">No active account detected</span>
+        )}
+      </div>
+      {king && !optimal ? (
+        <div class="mt-[8px] rounded-[12px] border border-gold/60 border-l-[3px] bg-gold/10 p-[10px]">
+          <div class="text-[11px] font-semibold text-gold">
+            👑 Orca King{" "}
+            <span class="ml-[4px] rounded-full bg-gold/15 px-[5px] py-[2px]">More quota</span>
           </div>
-        ) : null}
-      </dl>
-
-      {!refreshing && current.king ? (
-        <div class="mt-[6px]">
-          {activeWins ? (
-            <p class="rounded-[10px] bg-brand-soft px-[12px] py-[9px] text-center text-[13px] font-semibold text-brand">
-              👑 You&apos;re riding the Orca King!
-            </p>
-          ) : kingKey ? (
+          <Email account={king} />
+          <Quota account={king} now={now} />
+          <button
+            type="button"
+            disabled={switching}
+            onClick={() => kingKey && onSwitch(kingKey)}
+            class="boop-press mt-[8px] flex min-h-[36px] w-full items-center justify-center gap-[5px] rounded-[9px] bg-brand px-[10px] text-[12px] font-semibold text-brand-fg disabled:opacity-60"
+          >
+            {doneAction === action ? <Check size={14} aria-hidden="true" /> : null}
+            {switching
+              ? "Switching…"
+              : doneAction === action
+                ? "Switched!"
+                : noActive
+                  ? "Start Swimming →"
+                  : "Switch to Orca King →"}
+          </button>
+        </div>
+      ) : null}
+      {optimal && current.next ? (
+        <div class="mt-[8px] rounded-[10px] border border-line bg-surface px-[10px] py-[8px]">
+          <div class="flex items-center justify-between gap-[6px] text-[11px] font-semibold text-ink-muted">
+            <span>Next Dive #2 🌊</span>
             <button
               type="button"
-              disabled={isSwitching}
-              onClick={() => onSwitch(kingKey)}
-              class="boop-press flex min-h-[38px] w-full items-center justify-center gap-[6px] rounded-[10px] bg-brand px-[12px] py-[9px] text-[13px] font-semibold text-brand-fg hover:bg-brand-hover disabled:opacity-60"
+              onClick={() => current.next && onSwitch(accountKey(current.next))}
+              class="boop-press rounded-full border border-line px-[8px] py-[3px] text-[10px] text-ink"
             >
-              {justSwitched ? <Check size={14} aria-hidden="true" /> : null}
-              <span>
-                {isSwitching ? "Switching…" : justSwitched ? "Switched!" : "Switch to Orca King ⚡"}
-              </span>
+              Switch
             </button>
-          ) : null}
+          </div>
+          <Email account={current.next} />
+          <Quota account={current.next} now={now} compact />
         </div>
       ) : null}
     </section>
