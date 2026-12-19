@@ -41,14 +41,15 @@ export function getStateDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
+  if (env.BLOOPIE_STATE_DIR) return env.BLOOPIE_STATE_DIR;
   if (env.ORCA_BOOP_STATE_DIR) return env.ORCA_BOOP_STATE_DIR;
   if (platform === "win32") {
-    return path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "orca-boop");
+    return path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
   }
   if (platform === "darwin") {
-    return path.join(homedir(), "Library", "Application Support", "orca-boop");
+    return path.join(homedir(), "Library", "Application Support", "bloopie");
   }
-  return path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "orca-boop");
+  return path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -169,6 +170,17 @@ export async function loadDiskState(
     return sanitizePersistedState(JSON.parse(raw));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (stateDir.endsWith("bloopie")) {
+      const legacyDir = `${stateDir.slice(0, -"bloopie".length)}orca-boop`;
+      try {
+        const legacy = await readFile(path.join(legacyDir, "state.json"), "utf8");
+        const migrated = sanitizePersistedState(JSON.parse(legacy));
+        await atomicWriteJson(path.join(stateDir, "state.json"), migrated);
+        return migrated;
+      } catch (legacyError) {
+        if ((legacyError as NodeJS.ErrnoException).code !== "ENOENT") throw legacyError;
+      }
+    }
     return fallback;
   }
 }
@@ -181,15 +193,24 @@ export async function saveDiskState(
 }
 
 export async function loadDiskSettings(stateDir = getStateDir()): Promise<Settings> {
-  const raw = JSON.parse(await readFile(path.join(stateDir, "settings.json"), "utf8"));
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(path.join(stateDir, "settings.json"), "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !stateDir.endsWith("bloopie"))
+      throw error;
+    const legacyDir = `${stateDir.slice(0, -"bloopie".length)}orca-boop`;
+    raw = JSON.parse(await readFile(path.join(legacyDir, "settings.json"), "utf8"));
+    await atomicWriteJson(path.join(stateDir, "settings.json"), raw);
+  }
   if (
     !raw ||
     typeof raw !== "object" ||
     Array.isArray(raw) ||
-    typeof raw.autoBoopEnabled !== "boolean"
+    typeof (raw as Record<string, unknown>).autoBoopEnabled !== "boolean"
   )
     throw new Error("Invalid stored settings");
-  return parseSettings(raw);
+  return parseSettings(raw as Record<string, unknown>);
 }
 
 export async function saveDiskSettings(

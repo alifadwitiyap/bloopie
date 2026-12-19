@@ -234,14 +234,14 @@ var orca_plugin_default = {
   $schema: "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   id: "boop",
   publisher: "alifadwitiyap",
-  name: "Orca Boop",
-  version: "1.4.1",
+  name: "Bloopie",
+  version: "1.4.2",
   description: "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
   license: "MIT",
   icon: "asset/icon.png",
   cover: {
     path: "asset/cover.webp",
-    alt: "Orca Boop quota dashboard with swimming orca mascots"
+    alt: "Bloopie quota dashboard with swimming orca mascots"
   },
   engines: {
     orca: ">=1.4.248"
@@ -276,7 +276,7 @@ var orca_plugin_default = {
     panels: [
       {
         id: "boop",
-        title: "Orca Boop",
+        title: "Bloopie",
         entry: "dist/panel/index.html",
         icon: "gauge"
       }
@@ -284,34 +284,34 @@ var orca_plugin_default = {
     commands: [
       {
         id: "boop.boopAll",
-        title: "Orca Boop: Boop All Idle Accounts"
+        title: "Bloopie: Boop All Idle Accounts"
       },
       {
         id: "boop.switchRecommended",
-        title: "Orca Boop: Switch to Top Recommended Account"
+        title: "Bloopie: Switch to Top Recommended Account"
       },
       {
         id: "boop.refresh",
-        title: "Orca Boop: Refresh Quotas"
+        title: "Bloopie: Refresh Quotas"
       },
       {
         id: "boop.toggleAuto",
-        title: "Orca Boop: Toggle Auto-Boop"
+        title: "Bloopie: Toggle Auto-Boop"
       },
       {
         id: "boop.syncOsSchedule",
-        title: "Orca Boop: Sync OS Scheduler"
+        title: "Bloopie: Sync OS Scheduler"
       },
       {
         id: "boop.open",
-        title: "Orca Boop: Open Panel"
+        title: "Bloopie: Open Panel"
       }
     ],
     statusBarItems: [
       {
         id: "boop",
         icon: "gauge",
-        text: "Boop",
+        text: "Bloopie",
         command: "boop.open"
       }
     ],
@@ -571,14 +571,15 @@ function defaultPersistedState() {
   };
 }
 function getStateDir(env = process.env, platform = process.platform) {
+  if (env.BLOOPIE_STATE_DIR) return env.BLOOPIE_STATE_DIR;
   if (env.ORCA_BOOP_STATE_DIR) return env.ORCA_BOOP_STATE_DIR;
   if (platform === "win32") {
-    return path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "orca-boop");
+    return path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
   }
   if (platform === "darwin") {
-    return path.join(homedir(), "Library", "Application Support", "orca-boop");
+    return path.join(homedir(), "Library", "Application Support", "bloopie");
   }
-  return path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "orca-boop");
+  return path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
 }
 function isStringArray(value) {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -665,6 +666,17 @@ async function loadDiskState(stateDir = getStateDir(), fallback = defaultPersist
     return sanitizePersistedState(JSON.parse(raw));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
+    if (stateDir.endsWith("bloopie")) {
+      const legacyDir = `${stateDir.slice(0, -"bloopie".length)}orca-boop`;
+      try {
+        const legacy = await readFile(path.join(legacyDir, "state.json"), "utf8");
+        const migrated = sanitizePersistedState(JSON.parse(legacy));
+        await atomicWriteJson(path.join(stateDir, "state.json"), migrated);
+        return migrated;
+      } catch (legacyError) {
+        if (legacyError.code !== "ENOENT") throw legacyError;
+      }
+    }
     return fallback;
   }
 }
@@ -672,7 +684,16 @@ async function saveDiskState(state, stateDir = getStateDir()) {
   await atomicWriteJson(path.join(stateDir, "state.json"), state);
 }
 async function loadDiskSettings(stateDir = getStateDir()) {
-  const raw = JSON.parse(await readFile(path.join(stateDir, "settings.json"), "utf8"));
+  let raw;
+  try {
+    raw = JSON.parse(await readFile(path.join(stateDir, "settings.json"), "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT" || !stateDir.endsWith("bloopie"))
+      throw error;
+    const legacyDir = `${stateDir.slice(0, -"bloopie".length)}orca-boop`;
+    raw = JSON.parse(await readFile(path.join(legacyDir, "settings.json"), "utf8"));
+    await atomicWriteJson(path.join(stateDir, "settings.json"), raw);
+  }
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof raw.autoBoopEnabled !== "boolean")
     throw new Error("Invalid stored settings");
   return parseSettings(raw);
@@ -1487,7 +1508,7 @@ async function runCli(command, args, options = {}) {
   });
 }
 async function withTempCwd(fn) {
-  const dir = await mkdtemp(path3.join(os2.tmpdir(), "orca-boop-"));
+  const dir = await mkdtemp(path3.join(os2.tmpdir(), "bloopie-"));
   try {
     return await fn(dir);
   } finally {
@@ -1601,7 +1622,7 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
         void 0,
         options?.persistQuota
       ).catch(() => {
-        console.warn(`Orca Boop could not save the ${id} quota snapshot`);
+        console.warn(`Bloopie could not save the ${id} quota snapshot`);
         return storedQuotaReadings(id);
       });
       const quotaReadings = mergeQuotaReadings(readings, snapshots);

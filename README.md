@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="asset/banner.png" alt="Orca Boop banner" width="100%" />
+<img src="asset/banner.png" alt="Bloopie banner" width="100%" />
 
-# Orca Boop
+# Bloopie
 
 **Auto-prime idle 5-hour AI usage timers, factor weekly limits, monitor active accounts across providers, and switch accounts natively in Orca.**
 
@@ -12,7 +12,7 @@
 
 </div>
 
-Orca Boop keeps your **Claude**, **Codex**, and **Antigravity** quotas visible right inside Orca's sidebar and status bar. It tracks rolling 5-hour and weekly limits, wakes idle 5-hour windows with a single lightweight ping, ranks your accounts to surface the best usable window, and switches accounts through Orca's native controls.
+Bloopie keeps your **Claude**, **Codex**, and **Antigravity** quotas visible right inside Orca's sidebar and status bar. It tracks rolling 5-hour and weekly limits, wakes idle 5-hour windows with a single lightweight ping, ranks your accounts to surface the best usable window, and switches accounts through Orca's native controls.
 
 ## Features
 
@@ -30,21 +30,21 @@ Orca Boop keeps your **Claude**, **Codex**, and **Antigravity** quotas visible r
   <tr>
     <td align="center" valign="top" width="50%">
       <strong><code>All</code> View — Dark Theme</strong><br /><br />
-      <img src="previews/dark.png" alt="Orca Boop All view dark theme" width="280" />
+      <img src="previews/dark.png" alt="Bloopie All view dark theme" width="280" />
     </td>
     <td align="center" valign="top" width="50%">
       <strong><code>All</code> View — Light Theme</strong><br /><br />
-      <img src="previews/light.png" alt="Orca Boop All view light theme" width="280" />
+      <img src="previews/light.png" alt="Bloopie All view light theme" width="280" />
     </td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%">
       <strong>Provider Detail — Dark Theme</strong><br /><br />
-      <img src="previews/providers.png" alt="Orca Boop provider detail dark theme" width="280" />
+      <img src="previews/providers.png" alt="Bloopie provider detail dark theme" width="280" />
     </td>
     <td align="center" valign="top" width="50%">
       <strong>Provider Detail — Light Theme</strong><br /><br />
-      <img src="previews/providers-light.png" alt="Orca Boop provider detail light theme" width="280" />
+      <img src="previews/providers-light.png" alt="Bloopie provider detail light theme" width="280" />
     </td>
   </tr>
 </table>
@@ -69,7 +69,7 @@ Orca Boop keeps your **Claude**, **Codex**, and **Antigravity** quotas visible r
 ### Safety & Privacy
 
 - **Active-CLI-only Antigravity reads** — Antigravity refreshes only the verified active CLI account.
-- **No credential extraction** — Orca Boop never rotates vault identities in the background or extracts credentials from provider storage.
+- **No credential extraction** — Bloopie never rotates vault identities in the background or extracts credentials from provider storage.
 - **Conservative defaults** — Auto-Boop is enabled by default with built-in cooldown and weekly guards; **Auto-Switch** and **OS Scheduling** are strictly opt-in (disabled by default).
 
 ## Installation
@@ -85,8 +85,8 @@ Once listed in the catalog, install directly from **Settings → Plugins** in Or
 Clone the repository, build the bundle, and load it with the Orca CLI:
 
 ```sh
-git clone https://github.com/alifadwitiyap/orca-boop.git
-cd orca-boop
+git clone https://github.com/alifadwitiyap/bloopie.git
+cd bloopie
 npm ci
 npm run build
 orca plugin validate .
@@ -96,16 +96,16 @@ orca plugin open local.boop --panel boop
 
 ## Commands
 
-All commands are available from Orca's Command Palette, and clicking the **Boop** status bar item opens the panel directly.
+All commands are available from Orca's Command Palette, and clicking the **Bloopie** status bar item opens the panel directly.
 
 | Command ID | Title | Description |
 | --- | --- | --- |
-| `boop.open` | **Orca Boop: Open Panel** | Opens the Orca Boop sidebar panel. |
-| `boop.boopAll` | **Orca Boop: Boop All Idle Accounts** | Sends a lightweight ping to all eligible idle accounts. |
-| `boop.switchRecommended` | **Orca Boop: Switch to Top Recommended Account** | Switches Orca to the highest-ranked Orca King account. |
-| `boop.refresh` | **Orca Boop: Refresh Quotas** | Re-reads quota snapshots across configured providers. |
-| `boop.toggleAuto` | **Orca Boop: Toggle Auto-Boop** | Quickly enables or pauses background Auto-Boop. |
-| `boop.syncOsSchedule` | **Orca Boop: Sync OS Scheduler** | Syncs the opt-in background schedule with your OS scheduler. |
+| `boop.open` | **Bloopie: Open Panel** | Opens the Bloopie sidebar panel. |
+| `boop.boopAll` | **Bloopie: Boop All Idle Accounts** | Sends a lightweight ping to all eligible idle accounts. |
+| `boop.switchRecommended` | **Bloopie: Switch to Top Recommended Account** | Switches Orca to the highest-ranked Orca King account. |
+| `boop.refresh` | **Bloopie: Refresh Quotas** | Re-reads quota snapshots across configured providers. |
+| `boop.toggleAuto` | **Bloopie: Toggle Auto-Boop** | Quickly enables or pauses background Auto-Boop. |
+| `boop.syncOsSchedule` | **Bloopie: Sync OS Scheduler** | Syncs the opt-in background schedule with your OS scheduler. |
 
 ## Settings
 

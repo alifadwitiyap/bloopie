@@ -6,9 +6,11 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-export const WINDOWS_TASK_NAME = "OrcaBoop";
+export const WINDOWS_TASK_NAME = "Bloopie";
+export const LEGACY_WINDOWS_TASK_NAME = "OrcaBoop";
 export const LAUNCHD_LABEL = "dev.orca.boop";
-export const CRON_MARKER = "# orca-boop";
+export const CRON_MARKER = "# bloopie";
+export const LEGACY_CRON_MARKER = "# orca-boop";
 
 export type OsSyncOptions = {
   enabled: boolean;
@@ -111,7 +113,12 @@ export function buildCronLine(options: {
 export function updateCrontab(existing: string, cronLine: string | null): string {
   const kept = existing
     .split(/\r?\n/)
-    .filter((line) => line.length > 0 && !line.trimEnd().endsWith(CRON_MARKER));
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !line.trimEnd().endsWith(CRON_MARKER) &&
+        !line.trimEnd().endsWith(LEGACY_CRON_MARKER),
+    );
   if (cronLine) kept.push(cronLine);
   return kept.length > 0 ? `${kept.join("\n")}\n` : "";
 }
@@ -172,8 +179,8 @@ export function buildWindowsTaskArgs(options: OsSyncOptions): {
     // Pass paths through env so no user data is interpolated into PowerShell code.
     const script = [
       "$ErrorActionPreference = 'Stop'",
-      "$action = New-ScheduledTaskAction -Execute $env:ORCA_BOOP_NODE -Argument ('\"' + $env:ORCA_BOOP_SCRIPT + '\"')",
-      "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:ORCA_BOOP_INTERVAL))",
+      "$action = New-ScheduledTaskAction -Execute $env:BLOOPIE_NODE -Argument ('\"' + $env:BLOOPIE_SCRIPT + '\"')",
+      "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:BLOOPIE_INTERVAL))",
       "$settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable",
       `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`,
     ].join("; ");
@@ -182,9 +189,9 @@ export function buildWindowsTaskArgs(options: OsSyncOptions): {
       args: ["-NoProfile", "-NonInteractive", "-Command", script],
       env: {
         ...process.env,
-        ORCA_BOOP_NODE: nodePath,
-        ORCA_BOOP_SCRIPT: options.scriptPath,
-        ORCA_BOOP_INTERVAL: String(interval),
+        BLOOPIE_NODE: nodePath,
+        BLOOPIE_SCRIPT: options.scriptPath,
+        BLOOPIE_INTERVAL: String(interval),
       },
     };
   }
@@ -234,6 +241,11 @@ export async function syncOsSchedule(
     const logPath = options.logPath ?? path.join(path.dirname(options.scriptPath), "cli-boop.log");
 
     if (platform === "win32") {
+      try {
+        await run("schtasks", ["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME]);
+      } catch {
+        // Legacy task may not exist.
+      }
       const cmd = buildWindowsTaskArgs({ ...options, nodePath, logPath });
       await run(cmd.file, cmd.args, cmd.env ? { env: cmd.env } : undefined);
       return { ok: true };

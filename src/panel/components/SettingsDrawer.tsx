@@ -217,7 +217,7 @@ export function SettingsDrawer({
     <dialog
       ref={dialog}
       onCancel={onClose}
-      aria-label="Orca Boop settings"
+      aria-label="Bloopie settings"
       class="fixed inset-0 z-30 m-0 flex h-full w-full max-h-none max-w-none flex-col border-0 bg-surface p-0 text-ink boop-drawer-enter"
     >
       <header class="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface-card px-3.5 py-3">

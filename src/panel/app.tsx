@@ -236,8 +236,8 @@ function errorMessage(err: unknown, type: Action["type"]): string {
   const message = messageOf(err);
   if (workerDisconnected(message)) {
     return type === "state" || type === "refresh"
-      ? "Orca Boop lost its connection. Try Refresh Quotas again."
-      : "Orca Boop lost its connection before confirming the action. Refresh Quotas to check.";
+      ? "Bloopie lost its connection. Try Refresh Quotas again."
+      : "Bloopie lost its connection before confirming the action. Refresh Quotas to check.";
   }
   return message.trim() || "Action failed. Check the Splash Log for details.";
 }
@@ -715,7 +715,7 @@ export function App() {
         <div class="flex flex-wrap items-center justify-between gap-[6px]">
           <div class="flex flex-col items-start gap-[3px]">
             <h1 class="whitespace-nowrap text-[17px] font-semibold leading-[1.2] tracking-tight text-ink">
-              Orca Boop 🐋
+              Bloopie 🐋
             </h1>
             {panelState.osScheduled ? (
               <span
