@@ -40,6 +40,7 @@ export type Tier = "1A" | "1B" | "2" | "3A" | "3B" | "4";
 export type Ranked = Account & {
   tier: Tier;
   status: "idle" | "active" | "limit" | "needs_check" | "unreadable";
+  staleReset?: boolean;
 };
 export type Group = { label: string; accounts: Ranked[] };
 export type Exploration = { groups: Group[]; matched: number; best?: Ranked; active?: Ranked };

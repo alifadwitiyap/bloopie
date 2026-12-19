@@ -1,36 +1,42 @@
-# Strategi pemilihan akun pengganti Orca Boop
+# Strategi pemilihan akun Orca Boop v1.4
 
-## Tujuan
+Panel, indikator status, dan Auto-Switch memakai urutan yang sama untuk setiap penyedia. Pemilihan menggunakan kuota model yang dikonfigurasi atau kelompok kuota yang diminta. Kuota efektif adalah sisa terendah antara jendela 5 jam dan mingguan jika keduanya terbaca.
 
-Gunakan kuota Shared selagi tersedia karena pemakaian anggota lain bisa menguranginya sewaktu-waktu. Saat memilih antar-akun Shared, dahulukan akun yang reset 5 jamnya paling dekat. Gunakan akun Personal sebagai cadangan.
+## Syarat kandidat
 
-## Hasil audit
+Lewati akun yang gagal dibaca, kuotanya tidak terbaca, berstatus `needs_check`, sudah mencapai limit, atau belum memulai jendela pemakaian. Sisa 0% pada salah satu jendela juga menggugurkan akun. Jika waktu reset 5 jam atau mingguan yang valid sudah tiba atau lewat, perbarui pembacaan sebelum memakai akun tersebut.
 
-Panel dan Auto-Switch menggunakan urutan yang berbeda. Panel mendahulukan akun dengan kuota efektif di atas 20% dan menyaring pembacaan dari jendela yang sudah lewat. Auto-Switch langsung mengikuti tier dan belum memakai pemeriksaan kedaluwarsa yang sama.
+## Urutan prioritas
 
-Dalam simulasi, saat akun aktif tersisa 4%, panel memilih kandidat dengan sisa 80%. Auto-Switch dapat memilih akun Shared dengan sisa 6% atau akun yang waktu resetnya sudah lewat. Memilih Shared 6% bisa sesuai dengan tujuan baru selama kuotanya masih tersedia. Memilih berdasarkan pembacaan yang kedaluwarsa tetap perlu dicegah.
+Tempatkan kandidat pada kelompok pertama yang cocok. Jika semua pembanding dalam kelompok sama, gunakan `accountKey` agar hasil konsisten.
 
-## Aturan pemilihan yang diusulkan
+| Prioritas | Syarat | Urutan dalam kelompok |
+|---|---|---|
+| 1. Kuota besar segera reset | Sisa 5 jam ≥25% dengan reset dalam 30 menit, atau sisa mingguan ≥30% dengan reset dalam 6 jam | Shared dahulu, lalu waktu reset terdekat yang memenuhi syarat, kemudian kuota efektif terbesar |
+| 2. Shared sehat | Sisa 5 jam ≥ `sharedMinRemainingPercent` (default 15%) | Reset 5 jam terdekat, lalu sisa 5 jam terbesar. Perbedaan sisa mingguan yang positif tidak memengaruhi urutan |
+| 3. Personal sehat | Kuota efektif ≥20% | Ikuti urutan tingkat prioritas Personal yang sudah ada |
+| 4. Cadangan | Kandidat tersisa yang masih memiliki kuota positif | Shared dahulu, lalu kuota efektif terbesar, kemudian reset 5 jam terdekat |
 
-1. Saring akun yang tidak siap dipakai. Lewati akun dengan kesalahan pembacaan, status `needs_check`, atau kuota 5 jam maupun mingguan yang diketahui sudah habis. Baca ulang kuota jika waktu reset yang tercatat sudah lewat.
-2. Dahulukan Shared yang lolos pemeriksaan. Urutkan berdasarkan reset 5 jam terdekat. Jika waktu reset sama, dahulukan sisa kuota 5 jam terbesar. Tempatkan akun dengan waktu reset 5 jam yang belum diketahui setelah Shared dengan waktu reset terverifikasi.
-3. Gunakan sisa kuota 5 jam di atas 0% sebagai syarat Shared. Persentase dan waktu reset mingguan tidak memengaruhi urutan Shared. Kuota mingguan 0% tetap menggugurkan akun karena akses sudah terkena limit.
-4. Jika tidak ada Shared yang layak, gunakan aturan Personal yang ada di panel. Hitung kuota efektif dari nilai terendah antara sisa 5 jam dan mingguan jika keduanya terbaca. Dahulukan kandidat sehat sebelum mempertimbangkan urgensi reset.
-5. Pakai aturan kelayakan dan pengurutan yang sama untuk rekomendasi panel dan tujuan Auto-Switch.
+Contoh berikut mengasumsikan semua pembacaan masih berlaku dan reset mingguan lebih dari 6 jam lagi.
 
 | Akun | Jenis | Sisa 5 jam | Reset 5 jam | Sisa mingguan | Hasil |
 |---|---|---:|---:|---:|---|
-| A | Shared | 12% | 15 menit | 8% | Pilihan pertama |
-| B | Shared | 80% | 45 menit | 90% | Pilihan kedua |
-| C | Shared | 55% | 10 menit | 0% | Lewati |
-| D | Personal | 90% | 20 menit | 85% | Cadangan |
+| D | Personal | 90% | 20 menit | 85% | Pertama, kuota besar segera reset |
+| B | Shared | 80% | 45 menit | 90% | Kedua, Shared sehat |
+| A | Shared | 12% | 15 menit | 8% | Cadangan, sisa 5 jam di bawah 15% |
+| C | Shared | 55% | 10 menit | 0% | Gugur karena kuota mingguan habis |
 
 ## Kapan Auto-Switch berpindah
 
-- Saat Personal aktif, pilih Shared terbaik ketika sesi terkonfirmasi idle dan Auto-Switch sudah diaktifkan.
-- Saat Shared aktif, pertahankan akun sampai kuotanya habis atau akun tidak tersedia. Perubahan urutan antar-Shared saja tidak memicu perpindahan.
-- Jika sesi sedang berjalan atau statusnya belum diketahui, siapkan kandidat dan tunda perpindahan sampai sesi terkonfirmasi idle.
+Jika Auto-Switch aktif dan ada kandidat pengganti, periksa status sesi serta kesegaran data akun aktif terlebih dahulu. Tunda perpindahan jika status sesi belum diketahui atau pembacaan akun aktif menunggu pembaruan setelah reset.
 
-Perubahan langsung dari akun dengan sedikit sisa kuota dapat menambah frekuensi perpindahan. Aturan mempertahankan Shared aktif membatasi perpindahan yang hanya disebabkan perubahan ranking.
+- **Perpindahan wajib** berlaku saat pemakaian mencapai atau melampaui ambang yang dikonfigurasi, akun aktif hilang, atau akun aktif tidak lagi layak. Perpindahan ini dapat berlangsung saat sesi sedang digunakan.
+- **Perpindahan proaktif** hanya berlangsung saat sesi dipastikan menganggur dan kandidat berada di kelompok yang lebih tinggi. Pertahankan Shared yang masih sehat. Perubahan urutan dalam kelompok yang sama tidak memicu perpindahan.
 
-Dokumen ini adalah usulan strategi. Perilakunya belum diterapkan atau diuji dengan akun live.
+## Auto-Boop
+
+Auto-Boop aktif secara default sepanjang hari (00:00–23:59). Jika sisa mingguan kurang dari 20% dan reset masih lebih dari 3 hari lagi, tunda boop. Nilai `weeklyPaceGuardThresholdPercent` 0 menonaktifkan aturan ini. Pemeriksaan kuota minimum mingguan tetap berlaku.
+
+Akun `needs_check` dengan kuota terbaca mendapat satu kesempatan ulang setelah dua kali masa tunggu sejak boop terakhir. Jika jendela tetap belum berjalan setelah satu masa tunggu berikutnya, akun kembali ke `needs_check` sampai ada aktivitas nyata.
+
+Atur `staggeredBoopMinutes` untuk memberi jeda antarboop akun Personal berbeda pada penyedia yang sama. Nilai default 0 menonaktifkan jeda. Akun Shared tidak ikut dalam perhitungan jeda.

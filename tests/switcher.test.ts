@@ -37,7 +37,7 @@ test("agent parsing fails closed", () => {
   assert.equal(parseAgentListActive("bad", "claude"), null);
 });
 
-test("automatic switching skips a Shared target already at the switch threshold", () => {
+test("automatic switching uses a low-quota fallback when no healthier account exists", () => {
   const current = account({
     accountId: "current",
     isActiveInOrca: true,
@@ -57,14 +57,14 @@ test("automatic switching skips a Shared target already at the switch threshold"
     now,
     providerActive: false,
   };
-  assert.equal(evaluateAutoSwitch({ ...input, accounts: [current, low] }).shouldSwitch, false);
+  assert.equal(evaluateAutoSwitch({ ...input, accounts: [current, low] }).to?.accountId, "low");
   assert.equal(
     evaluateAutoSwitch({ ...input, accounts: [current, low, healthy] }).to?.accountId,
     "healthy",
   );
 });
 
-test("unknown current account does not auto-switch while idle", () => {
+test("unknown current account switches to an eligible candidate", () => {
   const result = evaluateAutoSwitch({
     provider: "claude",
     accounts: [account()],
@@ -72,7 +72,7 @@ test("unknown current account does not auto-switch while idle", () => {
     now,
     providerActive: false,
   });
-  assert.equal(result.shouldSwitch, false);
+  assert.equal(result.shouldSwitch, true);
 });
 
 test("unknown sessions fail closed and weekly threshold overrides active session", () => {
@@ -93,8 +93,18 @@ test("unknown sessions fail closed and weekly threshold overrides active session
       ...input,
       accounts: [{ ...accounts[0], weeklyUsedPercent: 95 }, accounts[1]],
     }).reason,
-    "active_threshold_reached",
+    "session_unknown",
   );
+  for (const providerActive of [true, false]) {
+    assert.equal(
+      evaluateAutoSwitch({
+        ...input,
+        providerActive,
+        accounts: [{ ...accounts[0], weeklyUsedPercent: 95 }, accounts[1]],
+      }).reason,
+      "active_threshold_reached",
+    );
+  }
   assert.equal(
     evaluateAutoSwitch({ ...input, accounts: [account({ fiveHourUsedPercent: 0 })] }).reason,
     "no_best",
@@ -128,4 +138,86 @@ test("idle does not justify switching within a tier, and completed sessions are 
     ),
     false,
   );
+});
+
+test("shared stickiness and personal-to-shared upgrades require idle", () => {
+  const shared = account({ accountId: "shared", isShared: true, fiveHourResetsAt: at(40) });
+  const currentShared = account({
+    accountId: "current",
+    isActiveInOrca: true,
+    isShared: true,
+    fiveHourResetsAt: at(120),
+  });
+  const input = { provider: "claude", settings: { ...defaults, autoSwitchEnabled: true }, now };
+  assert.equal(
+    evaluateAutoSwitch({ ...input, accounts: [currentShared, shared], providerActive: false })
+      .reason,
+    "already_optimal",
+  );
+  const personal = { ...currentShared, isShared: false };
+  assert.equal(
+    evaluateAutoSwitch({ ...input, accounts: [personal, shared], providerActive: false }).to
+      ?.accountId,
+    "shared",
+  );
+  assert.equal(
+    evaluateAutoSwitch({ ...input, accounts: [personal, shared], providerActive: true }).reason,
+    "session_active",
+  );
+  assert.equal(
+    evaluateAutoSwitch({ ...input, accounts: [personal, shared], providerActive: null }).reason,
+    "session_unknown",
+  );
+});
+
+test("busy read errors hard switch, while stale current waits for refresh", () => {
+  const current = account({ accountId: "current", isActiveInOrca: true });
+  const best = account({ accountId: "best", isShared: true });
+  const input = {
+    provider: "claude",
+    settings: { ...defaults, autoSwitchEnabled: true },
+    now,
+    providerActive: true,
+  };
+  assert.equal(
+    evaluateAutoSwitch({ ...input, accounts: [{ ...current, readError: "timeout" }, best] }).reason,
+    "active_threshold_reached",
+  );
+  assert.equal(
+    evaluateAutoSwitch({ ...input, accounts: [{ ...current, fiveHourResetsAt: at(0) }, best] })
+      .shouldSwitch,
+    false,
+  );
+});
+
+test("automatic switching projects the configured Antigravity model pool", () => {
+  const pool = {
+    poolId: "gemini",
+    label: "Gemini",
+    models: ["gemini-pro"],
+    fiveHourRemainingPercent: 0,
+    fiveHourResetsAt: null,
+    weeklyRemainingPercent: 80,
+    weeklyResetsAt: null,
+  };
+  const current = account({
+    accountId: "current",
+    provider: "antigravity",
+    isActiveInOrca: true,
+    modelPools: [pool],
+  });
+  const other = account({ accountId: "other", provider: "antigravity" });
+  const result = evaluateAutoSwitch({
+    provider: "antigravity",
+    accounts: [current, other],
+    settings: {
+      ...defaults,
+      autoSwitchEnabled: true,
+      providerModels: { antigravity: "gemini-pro" },
+    },
+    now,
+    providerActive: true,
+  });
+  assert.equal(result.to?.accountId, "other");
+  assert.equal(result.reason, "active_threshold_reached");
 });

@@ -1,6 +1,27 @@
 import { type Account, accountKey } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
-import { IDLE_RESET_THRESHOLD_MS, isWithinActiveHours, parseMs } from "./guard";
+import { type CycleRecord, IDLE_RESET_THRESHOLD_MS, isWithinActiveHours, parseMs } from "./guard";
+
+export function shouldStaggerBoop(
+  account: Account,
+  accounts: readonly Account[],
+  ledger: Readonly<Record<string, CycleRecord>>,
+  now: number,
+  staggeredBoopMinutes: number,
+): boolean {
+  if (account.isShared || staggeredBoopMinutes <= 0) return false;
+  const cutoff = now - staggeredBoopMinutes * 60_000;
+  return accounts.some((other) => {
+    if (
+      other.provider !== account.provider ||
+      other.isShared ||
+      other.accountId === account.accountId
+    )
+      return false;
+    const record = ledger[accountKey(other)];
+    return !!record && record.lastBoopAt > cutoff;
+  });
+}
 
 // Node.js setTimeout clamps delays above 2^31 - 1 ms (~24.8 days).
 export const MAX_TIMEOUT_MS = 2_147_483_647;

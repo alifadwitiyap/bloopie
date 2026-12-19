@@ -4,16 +4,12 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { Disposable, JsonValue, OrcaWorkerApi } from "orca/worker";
 import { boopQuota, explore } from "./core/explore";
-import {
-  isWithinActiveHours,
-  reconcileNeedsCheck,
-  recordBoopAttempt,
-  shouldBoop,
-} from "./core/guard";
+import { isWithinActiveHours } from "./core/guard";
 import { isOsScheduleEnabled, syncOsSchedule } from "./core/os-scheduler";
-import { hasRecommendationQuota, rankAccounts } from "./core/priority";
 import { type QuotaAttempt, quotaAttemptAfter, quotaRefreshAt } from "./core/quota-refresh";
+import { applyMetaAndLedger, evaluateAndBoopAccount } from "./core/runner-core";
 import { type DueOutcome, DynamicScheduler, type ResetTarget } from "./core/scheduler";
+import { selectBestAccount } from "./core/selector";
 import {
   appendActivity,
   createSerializer,
@@ -36,7 +32,7 @@ import { type Account, type Action, accountKey, type PanelState } from "./shared
 import { defaults, parseSettings, type Settings } from "./shared/settings";
 
 const execFileAsync = promisify(execFile);
-const BOOP_TIMEOUT_MS = 60_000;
+
 const ADAPTERS: readonly ProviderAdapter[] = [antigravity, claude, codex];
 const adapterMap = new Map<string, ProviderAdapter>(ADAPTERS.map((a) => [a.id, a]));
 
@@ -47,33 +43,6 @@ function resolveCliBoopPath(): string {
   return path.join(here, "cli-boop.mjs");
 }
 
-function applyMetaAndLedger(
-  snapshots: AccountQuotaSnapshot[],
-  state: PersistedState,
-  now: number,
-  settings: Settings,
-  reconcile = true,
-): Account[] {
-  const { cooldownMinutes } = settings;
-  return snapshots.map((snap) => {
-    const key = accountKey(snap);
-    const meta = state.meta[key] ?? { isShared: false, excludedFromAutoBoop: false };
-    const temp: Account = { ...snap, ...meta };
-    const record = state.ledger[key];
-    const reconciled = reconcileNeedsCheck(boopQuota(temp, settings), record, now, cooldownMinutes);
-    if (reconcile && reconciled) state.ledger[key] = reconciled;
-    const cooldownUntil =
-      reconciled && now - reconciled.lastBoopAt < cooldownMinutes * 60_000
-        ? reconciled.lastBoopAt + cooldownMinutes * 60_000
-        : undefined;
-    return {
-      ...temp,
-      needsCheck: reconciled?.needsCheck === true,
-      ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-    };
-  });
-}
-
 function toHostSettingValue(key: keyof Settings, value: Settings[keyof Settings]): JsonValue {
   if (key === "providerModels" || key === "providerCustomArgs") {
     return JSON.stringify(value);
@@ -81,7 +50,20 @@ function toHostSettingValue(key: keyof Settings, value: Settings[keyof Settings]
   return value as JsonValue;
 }
 
-function formatStatusBar(
+export function selectForAutoSwitch(
+  accounts: Account[],
+  provider: string,
+  settings: Settings,
+  now: number,
+  refresh: (keys: string[]) => void,
+) {
+  const scoped = accounts.filter((account) => account.provider === provider);
+  const selection = selectBestAccount(scoped, settings, now, { projectConfiguredModel: true });
+  if (selection.staleKeys.length) refresh(selection.staleKeys);
+  return selection;
+}
+
+export function formatStatusBar(
   accounts: Account[],
   settings: Settings,
   now: number,
@@ -90,38 +72,35 @@ function formatStatusBar(
   tone: "neutral" | "accent" | "success" | "warning" | "danger";
   tooltip: string;
 } {
-  const ranked = rankAccounts(accounts, settings, now);
-  const alternatives = ranked.filter(
-    (account) => !account.isActiveInOrca && hasRecommendationQuota(account, settings),
-  );
-  const threshold = settings.autoSwitchThresholdPercent;
-  const activeOutranked = ranked.some((account) => {
-    if (!account.isActiveInOrca) return false;
-    const fiveUsed = account.fiveHourUsedPercent;
-    const wkUsed = account.weeklyUsedPercent;
-    const nearLimit =
-      (fiveUsed !== null && fiveUsed >= threshold) || (wkUsed !== null && wkUsed >= threshold);
-    return alternatives.some(
-      (other) =>
-        other.provider === account.provider &&
-        (nearLimit ||
-          ((other.tier === "1A" || other.tier === "1B") &&
-            ranked.indexOf(other) < ranked.indexOf(account))),
+  const ranked = [];
+  for (const provider of new Set(accounts.map((a) => a.provider))) {
+    const scoped = accounts.filter((a) => a.provider === provider);
+    const selection = selectBestAccount(scoped, settings, now, { projectConfiguredModel: true });
+    ranked.push(...selection.candidates);
+    // Preview the recommendation for an idle session without performing a switch.
+    const decision = evaluateAutoSwitch(
+      {
+        provider,
+        accounts: scoped,
+        settings: { ...settings, autoSwitchEnabled: true },
+        now,
+        providerActive: false,
+      },
+      selection,
     );
-  });
-
-  if (activeOutranked) {
-    const urgent = alternatives.find((a) => a.tier === "1A" || a.tier === "1B");
-    let suffix = "";
-    const reset = urgent?.tier === "1B" ? urgent.weeklyResetsAt : urgent?.fiveHourResetsAt;
-    if (reset) {
-      const mins = Math.max(0, Math.round((Date.parse(reset) - now) / 60_000));
-      if (Number.isFinite(mins)) suffix = ` (Reset ${mins}m)`;
-    }
+    if (!decision.shouldSwitch || !selection.best) continue;
+    const best = selection.best;
+    const resets = [best.fiveHourResetsAt, best.weeklyResetsAt]
+      .map((t) => (t ? Date.parse(t) - now : NaN))
+      .filter((ms) => ms > 0);
+    const suffix =
+      best.bucket === "expiring_high_value" && resets.length
+        ? ` (Reset ${Math.round(Math.min(...resets) / 60_000)}m)`
+        : "";
     return {
       text: `🔥 Boop · Switch?${suffix}`,
       tone: "warning",
-      tooltip: "Active account is near limit or outranked by an urgent reset account",
+      tooltip: `Recommended for ${provider}: ${best.label}`,
     };
   }
 
@@ -255,20 +234,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       .catch(() => undefined);
   }
 
-  function resolveModel(account: Account): string | undefined {
-    const configured = settings.providerModels[account.provider];
-    if (!configured || configured === "auto-lightest") return undefined;
-    if (configured.startsWith("custom:")) return configured;
-    if (account.availableModels.length > 0 && !account.availableModels.includes(configured)) {
-      logEvent(
-        `Model "${configured}" unavailable for ${accountKey(account)}; falling back to lightest`,
-        "warning",
-      );
-      return undefined;
-    }
-    return configured;
-  }
-
   function readAccounts() {
     return Promise.all(
       ADAPTERS.map(async (adapter) => {
@@ -366,14 +331,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       .sort((a, b) => a.at - b.at);
   }
 
-  function startQuotaRefresh(switchedKey?: string): void {
+  function startQuotaRefresh(switchedKey?: string, staleKeys: string[] = []): void {
     if (disposed) return;
     if (quotaBatch) {
-      if (switchedKey) void quotaBatch.then(() => startQuotaRefresh(switchedKey));
+      if (switchedKey || staleKeys.length)
+        void quotaBatch.then(() => startQuotaRefresh(switchedKey, staleKeys));
       return;
     }
     const due = dueQuotaAccounts().filter(({ key, at }) =>
-      switchedKey ? key === switchedKey : at <= Date.now(),
+      switchedKey
+        ? key === switchedKey
+        : staleKeys.length
+          ? staleKeys.includes(key)
+          : at <= Date.now(),
     );
     if (!due.length) return;
     quotaBatch = Promise.resolve()
@@ -440,14 +410,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     for (const provider of providers) {
       const adapter = adapterMap.get(provider);
       if (!adapter) continue;
+      const selection = selectForAutoSwitch(accounts, provider, settings, now, (keys) =>
+        startQuotaRefresh(undefined, keys),
+      );
       const providerActive = await detectProviderActive(provider);
-      const decision = evaluateAutoSwitch({
-        provider,
-        accounts,
-        settings,
-        now,
-        providerActive,
-      });
+      const decision = evaluateAutoSwitch(
+        { provider, accounts, settings, now, providerActive },
+        selection,
+      );
       if (!decision.shouldSwitch || !decision.to) continue;
       const res = await switchAccount(adapter, decision.to.accountId);
       if (res.ok) await fetchAllLocked();
@@ -472,53 +442,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function boopAccountLocked(
     target: Account,
     force: boolean,
+    automatic = false,
   ): Promise<"booped" | "skipped" | "failed"> {
     const adapter = adapterMap.get(target.provider);
     if (!adapter || !(await adapter.isInstalled())) return "skipped";
 
-    const key = accountKey(target);
-    const now = Date.now();
-    const supportsIsolated = adapter.supportsIsolatedProfile();
-    const guard = shouldBoop(boopQuota(target, settings), settings, now, {
+    return evaluateAndBoopAccount(target, {
+      adapter,
+      accounts,
+      settings,
+      state: persisted,
+      stateDir,
       force,
-      record: persisted.ledger[key],
+      log: logEvent,
+      automatic,
     });
-    if (
-      guard.eligible &&
-      !supportsIsolated &&
-      (await detectProviderActive(target.provider)) !== false
-    ) {
-      logEvent(`Skipped ${key}: skipped_active_session`, "warning");
-      return "skipped";
-    }
-    if (!guard.eligible) {
-      if (guard.reason === "read_error" || guard.reason === "unreadable_quota") {
-        logEvent(`Skipped ${key}: ${guard.reason}`, "warning");
-      } else if (guard.reason !== "not_idle") {
-        logEvent(`Skipped ${key}: ${guard.reason}`, "info");
-      }
-      return "skipped";
-    }
-
-    const result = await adapter.sendBoop(target, {
-      prompt: settings.boopPrompt,
-      model: resolveModel(target),
-      extraArgs: settings.providerCustomArgs[target.provider],
-      timeoutMs: BOOP_TIMEOUT_MS,
-    });
-
-    if (result.status === "booped" || result.status === "failed") {
-      persisted.ledger[key] = recordBoopAttempt(guard.cycleKey, now);
-      await saveDiskState(persisted, stateDir);
-    }
-    if (result.status === "booped") {
-      logEvent(`Booped ${key}${result.modelUsed ? ` (${result.modelUsed})` : ""}`, "info");
-    } else if (result.status === "failed") {
-      logEvent(`Boop failed for ${key}: ${result.reason ?? "unknown error"}`, "error");
-    } else {
-      logEvent(`Skipped ${key}: ${result.reason ?? "skipped"}`, "info");
-    }
-    return result.status;
   }
 
   function transaction<T>(fn: () => Promise<T>) {
@@ -548,7 +486,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               !isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd))
           )
             break;
-          const result = await boopAccountLocked(account, false);
+          const result = await boopAccountLocked(account, false, !manualBatch);
           if (result === "booped") booped++;
           if (result === "failed") failed++;
         }
@@ -652,7 +590,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         !isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd)
       )
         return "deferred";
-      const status = await boopAccountLocked(account, false);
+      const status = await boopAccountLocked(account, false, true);
       if (status === "booped") {
         await fetchAllLocked();
         await persist();

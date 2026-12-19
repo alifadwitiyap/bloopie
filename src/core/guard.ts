@@ -3,11 +3,13 @@ import type { Settings } from "../shared/settings";
 
 export const IDLE_RESET_THRESHOLD_MS = 299 * 60_000;
 export const WEEKLY_URGENT_MS = 24 * 60 * 60_000;
+const WEEKLY_PACE_MIN_MS = 3 * WEEKLY_URGENT_MS;
 
 export type CycleRecord = {
   lastBoopAt: number;
   lastCycleKey: string;
   needsCheck?: boolean;
+  recoveryAttemptedAt?: number;
 };
 
 export type GuardReason =
@@ -18,6 +20,7 @@ export type GuardReason =
   | "unreadable_quota"
   | "weekly_exhausted"
   | "weekly_too_low"
+  | "weekly_pace_guard"
   | "not_idle"
   | "cooldown"
   | "already_booped_cycle"
@@ -94,7 +97,7 @@ export function shouldBoop(
   options: GuardOptions = {},
 ): GuardResult {
   const cycleKey = deriveCycleKey(account, now);
-  if (options.supportsIsolatedProfile === false && options.providerActive !== false)
+  if (options.supportsIsolatedProfile !== true || typeof options.providerActive !== "boolean")
     return { eligible: false, reason: "skipped_active_session", cycleKey };
   if (options.force) {
     return { eligible: true, reason: "forced", cycleKey };
@@ -142,6 +145,16 @@ export function shouldBoop(
     }
   }
 
+  if (
+    settings.weeklyPaceGuardThresholdPercent > 0 &&
+    account.weeklyRemainingPercent !== null &&
+    account.weeklyRemainingPercent < settings.weeklyPaceGuardThresholdPercent
+  ) {
+    const reset = parseMs(account.weeklyResetsAt);
+    if (reset !== null && reset - now > WEEKLY_PACE_MIN_MS)
+      return { eligible: false, reason: "weekly_pace_guard", cycleKey };
+  }
+
   if (typeof account.cooldownUntil === "number" && account.cooldownUntil > now) {
     return { eligible: false, reason: "cooldown", cycleKey };
   }
@@ -150,7 +163,10 @@ export function shouldBoop(
     if (elapsed < cooldownMs) {
       return { eligible: false, reason: "cooldown", cycleKey };
     }
-    if (record.lastCycleKey === cycleKey) {
+    if (record.recoveryAttemptedAt === record.lastBoopAt) {
+      return { eligible: false, reason: "needs_check", cycleKey };
+    }
+    if (record.lastCycleKey === cycleKey && !isRecoveryPending(record)) {
       return {
         eligible: false,
         reason: cycleKey === "idle" ? "needs_check" : "already_booped_cycle",
@@ -160,6 +176,16 @@ export function shouldBoop(
   }
 
   return { eligible: true, reason: "ok", cycleKey };
+}
+
+// A later timestamp reserves one retry across polls. Equal timestamps mean it ran.
+export function isRecoveryPending(record: CycleRecord | undefined): boolean {
+  return (
+    !!record &&
+    !record.needsCheck &&
+    record.recoveryAttemptedAt !== undefined &&
+    record.recoveryAttemptedAt > record.lastBoopAt
+  );
 }
 
 export function reconcileNeedsCheck(
@@ -173,16 +199,26 @@ export function reconcileNeedsCheck(
   if (!isUnstarted(account, now)) {
     // Confirmed activity ends the idle cycle. A subsequent idle window can be primed.
     return {
-      ...record,
+      lastBoopAt: record.lastBoopAt,
       lastCycleKey:
         parseMs(account.fiveHourResetsAt) === null ? "active" : deriveCycleKey(account, now),
       needsCheck: false,
     };
   }
   const cooldownMs = cooldownMinutes * 60_000;
+  if (isRecoveryPending(record)) return record;
+  if (
+    record.needsCheck &&
+    now - record.lastBoopAt >= 2 * cooldownMs &&
+    (record.recoveryAttemptedAt === undefined || record.recoveryAttemptedAt < record.lastBoopAt)
+  ) {
+    return { ...record, needsCheck: false, recoveryAttemptedAt: now };
+  }
   if (
     !record.needsCheck &&
-    (record.lastCycleKey === "idle" || record.lastCycleKey === deriveCycleKey(account, now)) &&
+    (record.recoveryAttemptedAt === record.lastBoopAt ||
+      record.lastCycleKey === "idle" ||
+      record.lastCycleKey === deriveCycleKey(account, now)) &&
     now - record.lastBoopAt >= cooldownMs
   ) {
     return { ...record, needsCheck: true };
@@ -190,8 +226,20 @@ export function reconcileNeedsCheck(
   return record;
 }
 
-export function recordBoopAttempt(cycleKey: string, now: number): CycleRecord {
-  return { lastBoopAt: now, lastCycleKey: cycleKey, needsCheck: false };
+export function recordBoopAttempt(
+  cycleKey: string,
+  now: number,
+  previous?: CycleRecord,
+): CycleRecord {
+  const recovered =
+    previous?.recoveryAttemptedAt !== undefined &&
+    previous.recoveryAttemptedAt >= previous.lastBoopAt;
+  return {
+    lastBoopAt: now,
+    lastCycleKey: cycleKey,
+    needsCheck: false,
+    ...(recovered ? { recoveryAttemptedAt: now } : {}),
+  };
 }
 
 function parseClockMinutes(hhmm: string): number {

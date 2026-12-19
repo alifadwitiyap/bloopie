@@ -1,0 +1,537 @@
+import { execFile } from "node:child_process";
+import { constants, existsSync, statSync } from "node:fs";
+import { access, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  getOrcaDataRoot,
+  isRecord,
+  isSafeAccountId,
+  mergeQuotaReadings,
+  type RawAccountEntry,
+  type RawAccountListResult,
+  type RawProviderAccounts,
+  type RawProviderRateLimit,
+  type RawRateBucket,
+  type RawRateWindow,
+  readProviderSnapshots,
+  readUsageReadings,
+  storedQuotaReadings,
+} from "./quota-store";
+import { type BuildSnapshotsOptions, buildProviderSnapshots } from "./snapshot-builder";
+import type { ProviderAdapter } from "./types";
+
+export const DEFAULT_CLI_TIMEOUT_MS = 20_000;
+export const DEFAULT_LIST_CACHE_TTL_MS = 2_000;
+const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+
+export interface CatalogModel {
+  id: string;
+  label?: string;
+  efforts?: Array<{ value: string }>;
+}
+
+export interface RunCliOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}
+
+export function isVaultPath(targetPath: string): boolean {
+  const segments = path.normalize(targetPath).split(/[\\/]+/);
+  return segments.some((segment) => segment.toLowerCase() === "vault");
+}
+
+export function resolvePathInside(baseDir: string, ...segments: string[]): string | null {
+  if (!baseDir || segments.some((s) => !s || s.includes("\0"))) return null;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, ...segments);
+  const relative = path.relative(resolvedBase, resolvedTarget);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  return resolvedTarget;
+}
+
+export function verifyProfileDir(dir: string | undefined, allowedBaseDir?: string): string | null {
+  if (!dir || typeof dir !== "string" || dir.includes("\0")) return null;
+  if (!path.isAbsolute(dir)) return null;
+  if (isVaultPath(dir)) return null;
+  const resolved = path.resolve(dir);
+  if (allowedBaseDir) {
+    const resolvedBase = path.resolve(allowedBaseDir);
+    const relative = path.relative(resolvedBase, resolved);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  }
+  try {
+    return existsSync(resolved) && statSync(resolved).isDirectory() ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveAccountProfileDir(
+  provider: string,
+  accountId: string,
+  explicitProfileDir?: string,
+  dataRoot: string = getOrcaDataRoot(),
+): string | null {
+  if (explicitProfileDir) {
+    const verifiedExplicit = verifyProfileDir(explicitProfileDir);
+    if (verifiedExplicit) return verifiedExplicit;
+  }
+  if (!isSafeAccountId(accountId)) return null;
+
+  if (provider === "codex") {
+    const base = path.join(dataRoot, "codex-accounts");
+    const candidate = resolvePathInside(base, accountId, "home");
+    return candidate ? verifyProfileDir(candidate, base) : null;
+  }
+
+  if (provider === "claude") {
+    const base = path.join(dataRoot, "claude-accounts");
+    const homeCandidate = resolvePathInside(base, accountId, "home");
+    if (homeCandidate) {
+      const verifiedHome = verifyProfileDir(homeCandidate, base);
+      if (verifiedHome) return verifiedHome;
+    }
+    const directCandidate = resolvePathInside(base, accountId);
+    return directCandidate ? verifyProfileDir(directCandidate, base) : null;
+  }
+
+  // Antigravity uses a vault directory by default; never read or expose vault paths.
+  return null;
+}
+
+export function parseAccountListJson(raw: string): RawAccountListResult | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || parsed.ok !== true || !isRecord(parsed.result)) return null;
+    const result = parsed.result;
+    const providers: Record<string, RawProviderAccounts> = {};
+    const rateLimits: Record<string, RawProviderRateLimit> = {};
+
+    const rawRateLimits = isRecord(result.rateLimits) ? result.rateLimits : {};
+    for (const [provider, limitValue] of Object.entries(rawRateLimits)) {
+      if (!isRecord(limitValue)) continue;
+      const buckets: RawRateBucket[] = [];
+      if (Array.isArray(limitValue.buckets)) {
+        for (const item of limitValue.buckets) {
+          if (!isRecord(item) || typeof item.id !== "string") continue;
+          buckets.push({
+            id: item.id,
+            group: typeof item.group === "string" ? item.group : undefined,
+            usedPercent: typeof item.usedPercent === "number" ? item.usedPercent : null,
+            resetsAt: typeof item.resetsAt === "number" ? item.resetsAt : null,
+            windowMinutes: typeof item.windowMinutes === "number" ? item.windowMinutes : null,
+          });
+        }
+      }
+      const usageMeta = isRecord(limitValue.usageMetadata) ? limitValue.usageMetadata : null;
+      const readingAcc =
+        usageMeta && isRecord(usageMeta.readingAccount) ? usageMeta.readingAccount : null;
+
+      rateLimits[provider] = {
+        session: isRecord(limitValue.session) ? (limitValue.session as RawRateWindow) : null,
+        weekly: isRecord(limitValue.weekly) ? (limitValue.weekly as RawRateWindow) : null,
+        updatedAt:
+          typeof limitValue.updatedAt === "number" || typeof limitValue.updatedAt === "string"
+            ? limitValue.updatedAt
+            : null,
+        error: typeof limitValue.error === "string" ? limitValue.error : null,
+        status: typeof limitValue.status === "string" ? limitValue.status : null,
+        usageMetadata: readingAcc
+          ? {
+              readingAccount: {
+                accountId: typeof readingAcc.accountId === "string" ? readingAcc.accountId : null,
+              },
+            }
+          : null,
+        buckets: buckets.length > 0 ? buckets : null,
+      };
+    }
+
+    for (const [key, value] of Object.entries(result)) {
+      if (key === "rateLimits" || !isRecord(value) || !Array.isArray(value.accounts)) continue;
+      const accounts: RawAccountEntry[] = [];
+      for (const item of value.accounts) {
+        if (!isRecord(item) || typeof item.id !== "string" || !isSafeAccountId(item.id)) continue;
+        accounts.push({
+          id: item.id,
+          email: typeof item.email === "string" ? item.email : undefined,
+          managedHomeRuntime:
+            typeof item.managedHomeRuntime === "string" ? item.managedHomeRuntime : undefined,
+          workspaceLabel: typeof item.workspaceLabel === "string" ? item.workspaceLabel : undefined,
+          workspaceAccountId:
+            typeof item.workspaceAccountId === "string" ? item.workspaceAccountId : undefined,
+          profileDir: typeof item.profileDir === "string" ? item.profileDir : undefined,
+        });
+      }
+      providers[key] = {
+        accounts,
+        activeAccountId: typeof value.activeAccountId === "string" ? value.activeAccountId : null,
+        selectedAccountId:
+          typeof value.selectedAccountId === "string" ? value.selectedAccountId : null,
+      };
+    }
+
+    return { providers, rateLimits };
+  } catch {
+    return null;
+  }
+}
+
+export function parseModelsJson(raw: string): CatalogModel[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || parsed.ok !== true || !isRecord(parsed.result)) return [];
+    const rawModels = parsed.result.models;
+    if (!Array.isArray(rawModels)) return [];
+    const models: CatalogModel[] = [];
+    for (const item of rawModels) {
+      if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()) continue;
+      const efforts: Array<{ value: string }> = [];
+      if (Array.isArray(item.efforts)) {
+        for (const effort of item.efforts) {
+          if (isRecord(effort) && typeof effort.value === "string" && effort.value.trim()) {
+            efforts.push({ value: effort.value });
+          }
+        }
+      }
+      models.push({
+        id: item.id,
+        label: typeof item.label === "string" ? item.label : undefined,
+        efforts: efforts.length > 0 ? efforts : undefined,
+      });
+    }
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+export function mapCatalogModelToCli(
+  modelId: string,
+  models: CatalogModel[],
+  preferredEffort = "low",
+): string {
+  const match = models.find((model) => model.id === modelId);
+  if (!match?.efforts || match.efforts.length === 0) return modelId;
+  if (modelId.endsWith(`-${preferredEffort}`)) return modelId;
+  const chosen =
+    match.efforts.find((effort) => effort.value === preferredEffort) ?? match.efforts[0];
+  return chosen ? `${modelId}-${chosen.value}` : modelId;
+}
+
+const LIGHT_MODEL_HINTS = [
+  "flash-lite",
+  "flash",
+  "mini",
+  "haiku",
+  "helium",
+  "nano",
+  "lite",
+  "small",
+];
+
+export function pickLightestModel(models: CatalogModel[], provider: string): string | undefined {
+  if (models.length === 0) return undefined;
+  const normalized = models.map((model) => ({
+    id: model.id,
+    lower: model.id.toLowerCase(),
+  }));
+  for (const hint of LIGHT_MODEL_HINTS) {
+    const found = normalized.find((model) => model.lower.includes(hint));
+    if (found) {
+      return provider === "antigravity" ? mapCatalogModelToCli(found.id, models, "low") : found.id;
+    }
+  }
+  const fallback = models[0].id;
+  return provider === "antigravity" ? mapCatalogModelToCli(fallback, models, "low") : fallback;
+}
+
+export function sanitizeExtraArgs(extraArgs: string[] | undefined): string[] {
+  if (!extraArgs || extraArgs.length === 0) return [];
+  return extraArgs.filter((arg) => typeof arg === "string" && !arg.includes("\0"));
+}
+
+async function resolveExecutable(command: string): Promise<string | null> {
+  if (command.includes(path.sep) || command.includes("/")) {
+    try {
+      await access(command, constants.X_OK);
+      return command;
+    } catch {
+      return null;
+    }
+  }
+  const pathEnv = process.env.PATH ?? "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const extensions = process.platform === "win32" ? [".exe", ".com"] : [""];
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      const candidate = path.join(dir, `${command}${ext}`);
+      try {
+        await access(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  return null;
+}
+
+export async function isCommandInstalled(command: string): Promise<boolean> {
+  return (await resolveExecutable(command)) !== null;
+}
+
+export async function runCli(command: string, args: string[], options: RunCliOptions = {}) {
+  // Windows can resolve bare "orca" to the desktop Orca.exe beside the worker.
+  const executable =
+    process.platform === "win32" && command === "orca" ? await resolveExecutable(command) : command;
+  if (!executable) return { ok: false, stdout: "", error: "Orca CLI missing from PATH" };
+  return new Promise<{ ok: boolean; stdout: string; error?: string }>((resolve) => {
+    const child = execFile(
+      executable,
+      args,
+      {
+        ...options,
+        timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+        maxBuffer: MAX_OUTPUT_BYTES,
+        encoding: "utf8",
+      },
+      (error, stdout) =>
+        resolve(
+          error
+            ? {
+                ok: false,
+                stdout: "",
+                error: error.killed
+                  ? `${command} timed out`
+                  : `${command} failed (${error.code ?? "unknown"})`,
+              }
+            : { ok: true, stdout },
+        ),
+    );
+    child.stdin?.end();
+  });
+}
+
+export async function withTempCwd<T>(fn: (cwd: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orca-boop-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+let cachedList: {
+  at: number;
+  result: { data: RawAccountListResult | null; error?: string };
+} | null = null;
+let inFlightList: Promise<{ data: RawAccountListResult | null; error?: string }> | null = null;
+
+export function invalidateAccountListCache(): void {
+  cachedList = null;
+  inFlightList = null;
+}
+
+export async function fetchOrcaAccountList(options?: {
+  forceRefresh?: boolean;
+  timeoutMs?: number;
+}): Promise<{ data: RawAccountListResult | null; error?: string }> {
+  const now = Date.now();
+  if (!options?.forceRefresh && cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) {
+    return cachedList.result;
+  }
+  if (!options?.forceRefresh && inFlightList) {
+    return inFlightList;
+  }
+
+  const request = (async () => {
+    const list = () =>
+      runCli("orca", ["account", "list", "--json"], {
+        timeoutMs: options?.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
+      });
+    let res = await list();
+    if (!res.ok && res.error && /failed \(\d+\)$/.test(res.error)) {
+      await delay(300);
+      res = await list();
+    }
+    if (!res.ok) {
+      return { data: null, error: res.error || "Failed to list Orca accounts" };
+    }
+    const parsed = parseAccountListJson(res.stdout);
+    if (!parsed) {
+      return { data: null, error: "Invalid JSON from orca account list --json" };
+    }
+    return { data: parsed };
+  })();
+
+  inFlightList = request;
+  try {
+    const result = await request;
+    if (result.data && inFlightList === request) cachedList = { at: Date.now(), result };
+    return result;
+  } finally {
+    if (inFlightList === request) {
+      inFlightList = null;
+    }
+  }
+}
+
+export async function fetchOrcaModelCatalog(
+  agentId: string,
+  timeoutMs: number = DEFAULT_CLI_TIMEOUT_MS,
+): Promise<CatalogModel[]> {
+  if (!/^[a-z][a-z0-9-]*$/.test(agentId)) return [];
+  const res = await runCli("orca", ["agent", "models", "--agent", agentId, "--json"], {
+    timeoutMs,
+  });
+  if (!res.ok) return [];
+  return parseModelsJson(res.stdout);
+}
+
+export async function selectOrcaAccount(
+  agentId: string,
+  accountId: string,
+  timeoutMs: number = DEFAULT_CLI_TIMEOUT_MS,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!/^[a-z][a-z0-9-]*$/.test(agentId)) {
+    return { ok: false, error: `Invalid provider id: ${agentId}` };
+  }
+  if (!isSafeAccountId(accountId)) {
+    return { ok: false, error: "Invalid account id" };
+  }
+  if (agentId === "antigravity" || agentId === "claude" || agentId === "codex") {
+    const { data } = await fetchOrcaAccountList({ forceRefresh: true, timeoutMs });
+    if (data) await readProviderSnapshots(agentId, data).catch(() => undefined);
+  }
+  const res = await runCli(
+    "orca",
+    ["account", "select", "--agent", agentId, "--account", accountId],
+    { timeoutMs },
+  );
+  invalidateAccountListCache();
+  if (!res.ok) {
+    return { ok: false, error: res.error || "Failed to switch account in Orca" };
+  }
+  return { ok: true };
+}
+
+export function createAdapter(
+  id: string,
+  displayName: string,
+  command: string,
+  args: (prompt: string, model: string | undefined, extra: string[]) => string[],
+  profileEnv?: string,
+  buildModelPools?: BuildSnapshotsOptions["buildModelPools"],
+): ProviderAdapter {
+  let catalog: CatalogModel[] = [];
+  let loading: Promise<string[]> | undefined;
+  function listAvailableModels() {
+    loading ??= fetchOrcaModelCatalog(id)
+      .then((models) => {
+        if (models.length) catalog = models;
+        return catalog.map((model) => model.id);
+      })
+      .finally(() => {
+        loading = undefined;
+      });
+    return loading;
+  }
+  return {
+    id,
+    displayName,
+    listAvailableModels,
+    isInstalled: () => isCommandInstalled(command),
+    supportsIsolatedProfile: () => Boolean(profileEnv),
+    switchAccount: (accountId) => selectOrcaAccount(id, accountId),
+    async fetchAccounts(options) {
+      const [list, readings, availableModels] = await Promise.all([
+        fetchOrcaAccountList(),
+        readUsageReadings(),
+        listAvailableModels(),
+      ]);
+      const listResult = list.data;
+      if (!listResult) throw new Error(list.error ?? "Unable to list Orca accounts");
+      const snapshots = await readProviderSnapshots(
+        id,
+        listResult,
+        undefined,
+        undefined,
+        options?.persistQuota,
+      ).catch(() => {
+        console.warn(`Orca Boop could not save the ${id} quota snapshot`);
+        return storedQuotaReadings(id);
+      });
+      const quotaReadings = mergeQuotaReadings(readings, snapshots);
+      return buildProviderSnapshots({
+        provider: id,
+        listResult,
+        readings: quotaReadings,
+        availableModels,
+        buildModelPools,
+        resolveProfileDir: (account) =>
+          profileEnv && account.managedHomeRuntime !== "wsl"
+            ? (resolveAccountProfileDir(id, account.id, account.profileDir) ?? undefined)
+            : undefined,
+      });
+    },
+    async sendBoop(account, options) {
+      const start = Date.now();
+      const base = {
+        provider: id,
+        accountId: account.accountId,
+        executedAt: new Date(start).toISOString(),
+      };
+      const env = { ...process.env };
+      if (profileEnv) {
+        const dir = verifyProfileDir(account.profileDir);
+        if (!dir)
+          return { ...base, status: "skipped", reason: "no_verified_profile", durationMs: 0 };
+        env[profileEnv] = dir;
+        for (const name of [
+          "OPENAI_API_KEY",
+          "CODEX_API_KEY",
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN",
+          "CLAUDE_CODE_OAUTH_TOKEN",
+        ])
+          delete env[name];
+      } else {
+        const { data } = await fetchOrcaAccountList({ forceRefresh: true });
+        if (!account.isActiveInOrca || data?.providers[id]?.activeAccountId !== account.accountId)
+          return { ...base, status: "skipped", reason: "no_verified_profile", durationMs: 0 };
+      }
+      const chosen =
+        options.model && options.model !== "auto-lightest"
+          ? options.model
+          : id === "claude"
+            ? "haiku"
+            : pickLightestModel(catalog, id);
+      const model = chosen?.startsWith("custom:")
+        ? chosen.slice(7)
+        : chosen && id === "antigravity"
+          ? mapCatalogModelToCli(chosen, catalog)
+          : chosen;
+      const result = await withTempCwd((cwd) =>
+        runCli(command, args(options.prompt, model, sanitizeExtraArgs(options.extraArgs)), {
+          cwd,
+          env,
+          timeoutMs: options.timeoutMs,
+        }),
+      );
+      if (id === "antigravity") invalidateAccountListCache();
+      return {
+        ...base,
+        status: result.ok ? "booped" : "failed",
+        reason: result.error,
+        modelUsed: model,
+        durationMs: Date.now() - start,
+      };
+    },
+  };
+}

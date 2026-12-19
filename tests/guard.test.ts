@@ -1,9 +1,28 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { isWithinActiveHours, reconcileNeedsCheck, shouldBoop } from "../src/core/guard";
+import {
+  shouldBoop as checkBoop,
+  isWithinActiveHours,
+  reconcileNeedsCheck,
+  recordBoopAttempt,
+} from "../src/core/guard";
 import { rankAccount } from "../src/core/priority";
+import { shouldStaggerBoop } from "../src/core/scheduler";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
+
+function shouldBoop(
+  account: Parameters<typeof checkBoop>[0],
+  settings: Parameters<typeof checkBoop>[1],
+  time: number,
+  options: Parameters<typeof checkBoop>[3] = {},
+) {
+  return checkBoop(account, settings, time, {
+    providerActive: false,
+    supportsIsolatedProfile: true,
+    ...options,
+  });
+}
 
 test("idle boundaries, weekly guards and force", () => {
   const idle = account({ fiveHourUsedPercent: 0 });
@@ -118,7 +137,7 @@ test("readability, exclusions, cooldown and isolated session gates", () => {
   assert.equal(
     shouldBoop(idle, defaults, now, { supportsIsolatedProfile: false, providerActive: false })
       .reason,
-    "ok",
+    "skipped_active_session",
   );
   assert.equal(
     shouldBoop(idle, defaults, now, { supportsIsolatedProfile: true, providerActive: true }).reason,
@@ -159,4 +178,52 @@ test("weekly boundaries, exact cooldown, same cycle and manual override", () => 
     }).eligible,
     false,
   );
+});
+
+test("weekly pace guard applies only before the three-day boundary", () => {
+  const settings = { ...defaults, weeklyPaceGuardThresholdPercent: 20 };
+  const idle = account({ fiveHourUsedPercent: 0, weeklyRemainingPercent: 19 });
+  const safe = { providerActive: false, supportsIsolatedProfile: true };
+  assert.equal(
+    shouldBoop({ ...idle, weeklyResetsAt: at(3 * 1440 + 1) }, settings, now, safe).reason,
+    "weekly_pace_guard",
+  );
+  assert.equal(
+    shouldBoop({ ...idle, weeklyResetsAt: at(3 * 1440) }, settings, now, safe).eligible,
+    true,
+  );
+});
+
+test("unknown and nonisolated sessions fail closed even when forced", () => {
+  const idle = account({ fiveHourUsedPercent: 0 });
+  for (const options of [
+    { providerActive: null, supportsIsolatedProfile: true },
+    { providerActive: false, supportsIsolatedProfile: false },
+  ]) {
+    assert.equal(shouldBoop(idle, defaults, now, { ...options, force: true }).eligible, false);
+  }
+});
+
+test("persistent idle gets at most one recovery attempt", () => {
+  const idle = account({ fiveHourUsedPercent: 0, fiveHourResetsAt: at(300) });
+  const initial = { lastBoopAt: now - 30 * 60_000, lastCycleKey: "idle", needsCheck: true };
+  const healed = reconcileNeedsCheck(idle, initial, now, 15);
+  assert.equal(healed?.needsCheck, false);
+  assert.equal(healed?.recoveryAttemptedAt, now);
+  const retried = recordBoopAttempt("idle", now, healed);
+  const failed = reconcileNeedsCheck(idle, retried, now + 16 * 60_000, 15);
+  assert.equal(failed?.needsCheck, true);
+  const later = reconcileNeedsCheck(idle, failed, now + 31 * 60_000, 15);
+  assert.equal(later?.needsCheck, true);
+});
+
+test("stagger delays other personal accounts only within the configured window", () => {
+  const first = account({ accountId: "first" });
+  const next = account({ accountId: "next" });
+  const shared = account({ accountId: "shared", isShared: true });
+  const ledger = { "claude:first": { lastBoopAt: now - 60_000, lastCycleKey: "idle" } };
+  assert.equal(shouldStaggerBoop(next, [first, next, shared], ledger, now, 5), true);
+  assert.equal(shouldStaggerBoop(shared, [first, next, shared], ledger, now, 5), false);
+  assert.equal(shouldStaggerBoop(next, [first, next], ledger, now, 0), false);
+  assert.equal(shouldStaggerBoop(next, [first, next], ledger, now + 4 * 60_000, 5), false);
 });

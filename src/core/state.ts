@@ -108,6 +108,10 @@ export function sanitizePersistedState(raw: unknown): PersistedState {
           lastBoopAt: entry.lastBoopAt,
           lastCycleKey: entry.lastCycleKey,
           ...(entry.needsCheck === true ? { needsCheck: true } : {}),
+          ...(typeof entry.recoveryAttemptedAt === "number" &&
+          Number.isFinite(entry.recoveryAttemptedAt)
+            ? { recoveryAttemptedAt: entry.recoveryAttemptedAt }
+            : {}),
         };
       }
     }

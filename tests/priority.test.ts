@@ -1,6 +1,11 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { computeEffectiveRemaining, rankAccounts } from "../src/core/priority";
+import {
+  compareRanked,
+  computeEffectiveRemaining,
+  rankAccount,
+  rankAccounts,
+} from "../src/core/priority";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
@@ -34,13 +39,14 @@ test("tier boundaries, unavailable status and ordering", () => {
   ];
   const ranked = rankAccounts(values, defaults, now);
   const byId = Object.fromEntries(ranked.map((a) => [a.accountId, a]));
-  assert.equal(byId.past.tier, "3A");
+  assert.equal(byId.past.tier, "4");
+  assert.equal(byId.past.status, "needs_check");
   assert.equal(byId["weekly-low"].tier, "3B");
   assert.equal(byId["shared-low"].tier, "2");
   assert.equal(byId.soon.tier, "3A");
   assert.deepEqual(
     ranked.filter((a) => a.tier === "4").map((a) => a.status),
-    ["idle", "needs_check", "unreadable", "limit"],
+    ["idle", "needs_check", "unreadable", "limit", "needs_check"],
   );
 });
 
@@ -67,4 +73,30 @@ test("tier boundaries and deterministic urgent tie breaks", () => {
   assert.equal(byId.below.tier, "3A");
   assert.equal(byId.weekly25.tier, "1B");
   assert.equal(byId.weekly24.tier, "3A");
+});
+
+test("expired resets sort behind fresh accounts even after ranking and within tier four", () => {
+  const earlier = now - 60_000;
+  const stale = rankAccount(
+    account({ accountId: "stale", fiveHourResetsAt: at(0) }),
+    defaults,
+    earlier,
+  );
+  const fresh = rankAccount(
+    account({ accountId: "fresh", fiveHourResetsAt: at(1) }),
+    defaults,
+    earlier,
+  );
+  assert.ok(compareRanked(stale, fresh, now) > 0);
+  const staleTier4 = rankAccount(
+    account({ accountId: "stale4", fiveHourUsedPercent: 0, fiveHourResetsAt: at(0) }),
+    defaults,
+    earlier,
+  );
+  const freshTier4 = rankAccount(
+    account({ accountId: "fresh4", fiveHourUsedPercent: 0, fiveHourResetsAt: at(1) }),
+    defaults,
+    earlier,
+  );
+  assert.ok(compareRanked(staleTier4, freshTier4, now) > 0);
 });

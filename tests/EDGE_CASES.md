@@ -131,3 +131,11 @@ Covers every guard, timer, tier, active-hours/wake path, auto-switch gate, `expl
 | O5  | OS scheduler escaping                          | No shell interpolation; Windows `wake` passes paths via env vars; Linux crontab single-quotes POSIX paths; macOS plist XML-escapes values |
 | O6  | Model deprecation fallback                     | Configured model absent from `availableModels` logs warning and passes `undefined` (lightest) to `sendBoop`                               |
 | O7  | `cli-boop --dry-run`                           | Never calls `sendBoop` or writes `state.json`                                                                                             |
+
+## v1.4 selection and boop cases
+
+- Stale reset: a reset at or before now is ineligible and requests a quota refresh.
+- Shared floor: 15% remains healthy; 4% is fallback.
+- Expiring override: an eligible high-value expiring personal account outranks a healthy shared account.
+- Weekly pace: under 20% and more than three days to reset blocks boop.
+- Auto-heal: after two cooldown periods allow one retry; persistent idle requires review again.

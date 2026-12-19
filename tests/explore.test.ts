@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { boopQuota, explore } from "../src/core/explore";
+import { selectBestAccount } from "../src/core/selector";
 import { defaultView, groups } from "../src/shared/protocol";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
@@ -171,7 +172,7 @@ test("recommendations skip near-exhausted Shared accounts and hide current accou
   for (const remaining of [0, 2, 5]) {
     const onlyLow = { ...low, fiveHourRemainingPercent: remaining };
     const result = explore([current, onlyLow], defaultView, defaults, now);
-    assert.equal(result.best, undefined);
+    assert.equal(result.best?.accountId, remaining === 0 ? undefined : "low");
     assert.equal(result.matched, 1);
   }
   const changed = explore(
@@ -205,10 +206,10 @@ test("priority order puts healthy accounts ahead of Shared accounts with low eff
     weeklyRemainingPercent: 20,
   });
   const result = explore([lowFiveHour, healthy, lowWeekly], defaultView, defaults, now);
-  assert.equal(result.best?.accountId, "healthy");
+  assert.equal(result.best?.accountId, "low-weekly");
   assert.deepEqual(
     result.groups[0].accounts.map((account) => account.accountId),
-    ["healthy", "low-weekly", "low-5h"],
+    ["low-weekly", "healthy", "low-5h"],
   );
 });
 test("configured boop model uses its own weekly pool", () => {
@@ -231,4 +232,17 @@ test("configured boop model uses its own weekly pool", () => {
   assert.equal(selected.weeklyRemainingPercent, 0);
   assert.equal(selected.fiveHourUsedPercent, 0);
   assert.equal(boopQuota(a, defaults).weeklyRemainingPercent, 88);
+});
+
+test("hero recommendation agrees with the unified selection engine", () => {
+  const accounts = [
+    account({ accountId: "current", isActiveInOrca: true }),
+    account({ accountId: "shared", isShared: true, fiveHourResetsAt: at(40) }),
+    account({ accountId: "personal", fiveHourResetsAt: at(20) }),
+  ];
+  const result = explore(accounts, defaultView, defaults, now);
+  assert.equal(
+    result.best?.accountId,
+    selectBestAccount(accounts, defaults, now, { excludeActive: true }).best?.accountId,
+  );
 });

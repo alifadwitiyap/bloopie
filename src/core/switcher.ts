@@ -1,9 +1,14 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ProviderAdapter } from "../providers/types";
-import type { Account, Ranked } from "../shared/protocol";
+import type { Account } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
-import { hasRecommendationQuota, rankAccounts, TIER_ORDER } from "./priority";
+import {
+  BUCKET_ORDER,
+  type SelectionCandidate,
+  type SelectionResult,
+  selectBestAccount,
+} from "./selector";
 
 const execFileAsync = promisify(execFile);
 
@@ -11,6 +16,7 @@ export type AutoSwitchReason =
   | "disabled"
   | "no_best"
   | "already_optimal"
+  | "stale_reset"
   | "active_threshold_reached"
   | "idle_better_tier"
   | "session_active"
@@ -27,8 +33,8 @@ export type AutoSwitchInput = {
 
 export type AutoSwitchDecision = {
   shouldSwitch: boolean;
-  from?: Ranked;
-  to?: Ranked;
+  from?: SelectionCandidate;
+  to?: SelectionCandidate;
   reason: AutoSwitchReason;
 };
 
@@ -40,46 +46,55 @@ function usedPercent(used: number | null, remaining: number | null): number | nu
   return null;
 }
 
-export function evaluateAutoSwitch(input: AutoSwitchInput): AutoSwitchDecision {
+export function evaluateAutoSwitch(
+  input: AutoSwitchInput,
+  selection?: SelectionResult,
+): AutoSwitchDecision {
   if (!input.settings.autoSwitchEnabled) {
     return { shouldSwitch: false, reason: "disabled" };
   }
-  const providerAccounts = input.accounts.filter((a) => a.provider === input.provider);
-  const ranked = rankAccounts(providerAccounts, input.settings, input.now);
-  const best = ranked.find((account) => hasRecommendationQuota(account, input.settings));
+  const { best, active: current } =
+    selection ??
+    selectBestAccount(
+      input.accounts.filter((account) => account.provider === input.provider),
+      input.settings,
+      input.now,
+      { projectConfiguredModel: true },
+    );
   if (!best) {
     return { shouldSwitch: false, reason: "no_best" };
   }
 
-  const current = ranked.find((a) => a.isActiveInOrca);
+  const route = { from: current, to: best };
   if (current && current.accountId === best.accountId) {
-    return { shouldSwitch: false, from: current, to: best, reason: "already_optimal" };
+    return { shouldSwitch: false, ...route, reason: "already_optimal" };
+  }
+  if (input.providerActive !== true && input.providerActive !== false) {
+    return { shouldSwitch: false, ...route, reason: "session_unknown" };
+  }
+  if (current?.staleReset) {
+    return { shouldSwitch: false, ...route, reason: "stale_reset" };
   }
 
   const threshold = input.settings.autoSwitchThresholdPercent;
-  if (current) {
-    const fiveUsed = usedPercent(current.fiveHourUsedPercent, current.fiveHourRemainingPercent);
-    const weeklyUsed = usedPercent(current.weeklyUsedPercent, current.weeklyRemainingPercent);
-    if (
-      (fiveUsed !== null && fiveUsed >= threshold) ||
-      (weeklyUsed !== null && weeklyUsed >= threshold)
-    ) {
-      return { shouldSwitch: true, from: current, to: best, reason: "active_threshold_reached" };
-    }
+  if (
+    !current ||
+    current.bucket === "ineligible" ||
+    (usedPercent(current.fiveHourUsedPercent, current.fiveHourRemainingPercent) ?? -Infinity) >=
+      threshold ||
+    (usedPercent(current.weeklyUsedPercent, current.weeklyRemainingPercent) ?? -Infinity) >=
+      threshold
+  ) {
+    return { shouldSwitch: true, ...route, reason: "active_threshold_reached" };
   }
 
-  // Fail closed when session state is active or unreadable.
-  if (input.providerActive === true) {
-    return { shouldSwitch: false, from: current, to: best, reason: "session_active" };
+  if (input.providerActive) {
+    return { shouldSwitch: false, ...route, reason: "session_active" };
   }
-  if (input.providerActive !== false) {
-    return { shouldSwitch: false, from: current, to: best, reason: "session_unknown" };
+  if (BUCKET_ORDER[best.bucket] < BUCKET_ORDER[current.bucket]) {
+    return { shouldSwitch: true, ...route, reason: "idle_better_tier" };
   }
-
-  if (current && TIER_ORDER[best.tier] < TIER_ORDER[current.tier]) {
-    return { shouldSwitch: true, from: current, to: best, reason: "idle_better_tier" };
-  }
-  return { shouldSwitch: false, from: current, to: best, reason: "already_optimal" };
+  return { shouldSwitch: false, ...route, reason: "already_optimal" };
 }
 
 export async function switchAccount(

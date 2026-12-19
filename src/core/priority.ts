@@ -44,6 +44,25 @@ export function computeEffectiveRemaining(
   return five ?? weekly;
 }
 
+export function hasExpiredReset(
+  account: Pick<
+    Account,
+    "fiveHourResetsAt" | "weeklyResetsAt" | "fiveHourRemainingPercent" | "weeklyRemainingPercent"
+  >,
+  now: number,
+): boolean {
+  const fiveHourReset = parseMs(account.fiveHourResetsAt);
+  const weeklyReset = parseMs(account.weeklyResetsAt);
+  return (
+    (fiveHourReset !== null && fiveHourReset <= now) || (weeklyReset !== null && weeklyReset <= now)
+  );
+}
+
+export function upcomingResetMs(resetsAt: Account["fiveHourResetsAt"], now: number): number | null {
+  const reset = parseMs(resetsAt);
+  return reset !== null && reset > now ? reset - now : null;
+}
+
 export function rankAccount(account: Account, settings: Settings, now: number): Ranked {
   const fiveHourRemainingPercent = finiteOrNull(account.fiveHourRemainingPercent);
   const weeklyRemainingPercent = finiteOrNull(account.weeklyRemainingPercent);
@@ -57,6 +76,10 @@ export function rankAccount(account: Account, settings: Settings, now: number): 
     weeklyRemainingPercent,
     effectiveRemainingPercent,
   };
+
+  if (hasExpiredReset(normalized, now)) {
+    return { ...normalized, tier: "4", status: "needs_check", staleReset: true };
+  }
 
   const hasAnyMetric =
     finiteOrNull(account.fiveHourUsedPercent) !== null ||
@@ -84,16 +107,13 @@ export function rankAccount(account: Account, settings: Settings, now: number): 
     return { ...normalized, tier: "4", status: "unreadable" };
   }
 
-  const fiveHourResetMs = parseMs(normalized.fiveHourResetsAt);
-  const fiveHourResetsIn = fiveHourResetMs === null ? null : fiveHourResetMs - now;
-  const weeklyResetMs = parseMs(normalized.weeklyResetsAt);
-  const weeklyResetsIn = weeklyResetMs === null ? null : weeklyResetMs - now;
+  const fiveHourResetsIn = upcomingResetMs(normalized.fiveHourResetsAt, now);
+  const weeklyResetsIn = upcomingResetMs(normalized.weeklyResetsAt, now);
 
   if (
     weeklyRemainingPercent !== null &&
     weeklyRemainingPercent > 0 &&
     fiveHourResetsIn !== null &&
-    fiveHourResetsIn >= 0 &&
     fiveHourResetsIn <= settings.urgentResetMinutes * 60_000 &&
     effectiveRemainingPercent >= settings.urgentMinRemainingPercent
   ) {
@@ -102,7 +122,6 @@ export function rankAccount(account: Account, settings: Settings, now: number): 
 
   if (
     weeklyResetsIn !== null &&
-    weeklyResetsIn >= 0 &&
     weeklyResetsIn <= settings.weeklyUrgentHours * 3_600_000 &&
     weeklyRemainingPercent !== null &&
     weeklyRemainingPercent >= settings.weeklyUrgentMinRemainingPercent
@@ -140,17 +159,17 @@ function cmpDescNullLast(a: number | null, b: number | null): number {
 }
 
 export function compareRanked(a: Ranked, b: Ranked, now: number): number {
+  // A reset can expire between ranking a snapshot and sorting it for display.
+  const aStale = a.staleReset === true || hasExpiredReset(a, now);
+  const bStale = b.staleReset === true || hasExpiredReset(b, now);
+  if (aStale !== bStale) return aStale ? 1 : -1;
   const tierDiff = TIER_ORDER[a.tier] - TIER_ORDER[b.tier];
   if (tierDiff !== 0) return tierDiff;
 
-  const a5h = parseMs(a.fiveHourResetsAt);
-  const b5h = parseMs(b.fiveHourResetsAt);
-  const a5hIn = a5h === null ? null : a5h - now;
-  const b5hIn = b5h === null ? null : b5h - now;
-  const aWk = parseMs(a.weeklyResetsAt);
-  const bWk = parseMs(b.weeklyResetsAt);
-  const aWkIn = aWk === null ? null : aWk - now;
-  const bWkIn = bWk === null ? null : bWk - now;
+  const a5hIn = upcomingResetMs(a.fiveHourResetsAt, now);
+  const b5hIn = upcomingResetMs(b.fiveHourResetsAt, now);
+  const aWkIn = upcomingResetMs(a.weeklyResetsAt, now);
+  const bWkIn = upcomingResetMs(b.weeklyResetsAt, now);
 
   let diff = 0;
   switch (a.tier) {

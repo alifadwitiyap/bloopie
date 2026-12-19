@@ -1,58 +1,19 @@
-import type { ModelQuotaPool } from "../providers/types";
 import type { Account, Exploration, Group, Ranked, Tier, ViewState } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
 import { parseMs } from "./guard";
+import { compareRanked, rankAccount, TIER_LABELS, TIER_ORDER } from "./priority";
+
 import {
-  compareRanked,
-  computeEffectiveRemaining,
-  hasRecommendationQuota,
-  LOW_QUOTA_PERCENT,
-  rankAccount,
-  TIER_LABELS,
-  TIER_ORDER,
-} from "./priority";
+  compareSelectionCandidates,
+  findMatchingPool,
+  projectPool,
+  selectBestAccount,
+  toSelectionCandidate,
+} from "./selector";
+
+export { boopQuota } from "./selector";
 
 const ALL_MODELS_LABEL = "All Models";
-
-function usedFromRemaining(remaining: number | null): number | null {
-  if (remaining === null || !Number.isFinite(remaining)) return null;
-  return Math.max(0, Math.min(100, 100 - remaining));
-}
-
-function projectPool(account: Account, pool: ModelQuotaPool): Account {
-  const effectiveRemainingPercent = computeEffectiveRemaining(
-    pool.fiveHourRemainingPercent,
-    pool.weeklyRemainingPercent,
-  );
-  return {
-    ...account,
-    fiveHourRemainingPercent: pool.fiveHourRemainingPercent,
-    fiveHourUsedPercent: usedFromRemaining(pool.fiveHourRemainingPercent),
-    fiveHourResetsAt: pool.fiveHourResetsAt,
-    weeklyRemainingPercent: pool.weeklyRemainingPercent,
-    weeklyUsedPercent: usedFromRemaining(pool.weeklyRemainingPercent),
-    weeklyResetsAt: pool.weeklyResetsAt,
-    effectiveRemainingPercent,
-  };
-}
-
-function findMatchingPool(account: Account, model: string): ModelQuotaPool | undefined {
-  if (!account.modelPools?.length) return undefined;
-  return (
-    account.modelPools.find((pool) => pool.poolId === model) ??
-    account.modelPools.find((pool) => pool.models.includes(model))
-  );
-}
-
-export function boopQuota(account: Account, settings: Settings): Account {
-  const choice = settings.providerModels[account.provider]?.replace(/^custom:/, "");
-  if (!choice || choice === "auto-lightest" || !account.modelPools?.length) return account;
-  const pool = findMatchingPool(account, choice);
-  if (pool) return projectPool(account, pool);
-  if (account.availableModels.includes(choice))
-    return { ...account, readError: "No quota reading for the configured model" };
-  return account;
-}
 
 function matchesStatus(ranked: Ranked, status: ViewState["statuses"][number]): boolean {
   switch (status) {
@@ -102,14 +63,10 @@ export function compareRecommendationPriority(
   settings: Settings,
   now: number,
 ): number {
-  const aEligible = hasRecommendationQuota(a, settings);
-  const bEligible = hasRecommendationQuota(b, settings);
-  const aHealthy = aEligible && (a.effectiveRemainingPercent ?? 0) > LOW_QUOTA_PERCENT;
-  const bHealthy = bEligible && (b.effectiveRemainingPercent ?? 0) > LOW_QUOTA_PERCENT;
-  return (
-    Number(bHealthy) - Number(aHealthy) ||
-    Number(bEligible) - Number(aEligible) ||
-    compareRanked(a, b, now)
+  return compareSelectionCandidates(
+    toSelectionCandidate(a, settings, now),
+    toSelectionCandidate(b, settings, now),
+    now,
   );
 }
 
@@ -155,32 +112,19 @@ export function explore(
   const modelFilter = view.model.trim();
   const providerSet = view.providers.length > 0 ? new Set(view.providers) : null;
 
-  // Scope Hero strictly by provider and model/pool filters (never status or search).
-  const scoped: Account[] = [];
-  for (const account of accounts) {
-    if (providerSet && !providerSet.has(account.provider)) continue;
-    if (!modelFilter) {
-      scoped.push(account);
-      continue;
-    }
-    const pool = findMatchingPool(account, modelFilter);
-    if (pool) {
-      scoped.push(projectPool(account, pool));
-    } else if (account.availableModels.includes(modelFilter)) {
-      scoped.push(account);
-    }
-  }
-
-  const rankedScoped = scoped
-    .map((account) => rankAccount(account, settings, now))
-    .sort(makeComparator("priority", settings, now));
-
-  const best = rankedScoped.find(
-    (account) => !account.isActiveInOrca && hasRecommendationQuota(account, settings),
-  );
-  const active = best
-    ? rankedScoped.find((account) => account.provider === best.provider && account.isActiveInOrca)
-    : rankedScoped.find((account) => account.isActiveInOrca);
+  // Provider and model filters scope the Hero independently of status and search.
+  const scoped = providerSet
+    ? accounts.filter((account) => providerSet.has(account.provider))
+    : accounts;
+  const {
+    best,
+    active,
+    candidates: rankedScoped,
+  } = selectBestAccount(scoped, settings, now, {
+    modelFilter,
+    projectConfiguredModel: true,
+    excludeActive: true,
+  });
 
   const searchNeedle = view.search.trim().toLowerCase();
   const cmp = makeComparator(view.sortBy, settings, now);

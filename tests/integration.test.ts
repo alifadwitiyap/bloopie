@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { OrcaWorkerApi } from "orca/worker";
-import { isReadableQuota, shouldBoop } from "../src/core/guard";
+import { explore } from "../src/core/explore";
+import { shouldBoop as checkBoop, isReadableQuota } from "../src/core/guard";
 import {
   buildCronLine,
   buildLaunchdPlist,
@@ -16,7 +17,8 @@ import {
 import { rankAccount } from "../src/core/priority";
 import { quotaAttemptAfter, quotaRefreshAt } from "../src/core/quota-refresh";
 import { appendActivity, createSerializer, withDiskLock } from "../src/core/state";
-import activate, { deactivate } from "../src/main";
+import { evaluateAutoSwitch } from "../src/core/switcher";
+import activate, { deactivate, formatStatusBar, selectForAutoSwitch } from "../src/main";
 import { computeProviderHeroes } from "../src/panel/app";
 import { antigravity, parseAntigravityPools } from "../src/providers/antigravity";
 import { claude } from "../src/providers/claude";
@@ -35,6 +37,19 @@ import { type Action, defaultView, type PanelState } from "../src/shared/protoco
 import { defaults, parseSettings, settingsSchema } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
+function shouldBoop(
+  account: Parameters<typeof checkBoop>[0],
+  settings: Parameters<typeof checkBoop>[1],
+  time: number,
+  options: Parameters<typeof checkBoop>[3] = {},
+) {
+  return checkBoop(account, settings, time, {
+    providerActive: false,
+    supportsIsolatedProfile: true,
+    ...options,
+  });
+}
+
 test("Orca scalar settings and provider maps round trip and reject malformed values", () => {
   const host = Object.fromEntries(settingsSchema.map((s) => [s.key, s.default]));
   assert.deepEqual(parseSettings(host), defaults);
@@ -45,6 +60,14 @@ test("Orca scalar settings and provider maps round trip and reject malformed val
   assert.equal(parseSettings({}).recommendationQuotaThresholdPercent, 5);
   for (const raw of [
     { recommendationQuotaThresholdPercent: -1 },
+    { sharedMinRemainingPercent: -1 },
+    { sharedMinRemainingPercent: 101 },
+    { sharedMinRemainingPercent: 15.5 },
+    { weeklyPaceGuardThresholdPercent: -1 },
+    { weeklyPaceGuardThresholdPercent: 101 },
+    { weeklyPaceGuardThresholdPercent: 20.5 },
+    { staggeredBoopMinutes: -1 },
+    { staggeredBoopMinutes: 0.5 },
     { recommendationQuotaThresholdPercent: 101 },
     { recommendationQuotaThresholdPercent: 2.5 },
     { pollIntervalMinutes: 1 },
@@ -646,4 +669,43 @@ test("worker and runner serialize disk writes and recover after a rejected opera
   for (let n = 0; n < 21; n++) log = appendActivity(log, String(n), "info", n);
   assert.equal(log.length, 20);
   assert.equal(log[0].message, "1");
+});
+
+test("hero, status bar and automatic switch identify the same recommendation", () => {
+  const accounts = [
+    account({ accountId: "current", label: "Current", isActiveInOrca: true }),
+    account({ accountId: "shared", label: "Harbor Unique", isShared: true }),
+  ];
+  const settings = { ...defaults, autoSwitchEnabled: true };
+  const hero = explore(accounts, defaultView, settings, now).best;
+  const decision = evaluateAutoSwitch({
+    provider: "claude",
+    accounts,
+    settings,
+    now,
+    providerActive: false,
+  });
+  assert.equal(hero?.accountId, "shared");
+  assert.equal(decision.to?.accountId, hero?.accountId);
+  const status = formatStatusBar(accounts, settings, now);
+  assert.equal(status.tooltip, "Recommended for claude: Harbor Unique");
+  assert.equal(status.tone, "warning");
+  const sticky = formatStatusBar([{ ...accounts[0], isShared: true }, accounts[1]], settings, now);
+  assert.notEqual(sticky.tone, "warning");
+});
+
+test("auto-switch selection requests refresh for resets at or before now", () => {
+  for (const reset of [at(-1), at(0)]) {
+    const calls: string[][] = [];
+    const selection = selectForAutoSwitch(
+      [account({ accountId: "stale", fiveHourResetsAt: reset }), account({ accountId: "fresh" })],
+      "claude",
+      defaults,
+      now,
+      (keys) => calls.push(keys),
+    );
+    assert.equal(selection.best?.accountId, "fresh");
+    assert.deepEqual(calls, [selection.staleKeys]);
+    assert.ok(calls[0].length > 0);
+  }
 });
