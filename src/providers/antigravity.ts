@@ -203,11 +203,19 @@ export async function readAntigravityQuota(
     return null;
   }
 
-  const usageResult = await withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd }));
-  if (!usageResult.ok) return null;
-
-  const parsed = parseAntigravityUsageJson(usageResult.stdout);
-  if (!parsed) return null;
+  // agy can briefly return only one quota group while its usage view settles.
+  // Keep both groups when that happens so a transient partial response cannot
+  // make the panel lose either the 5h or weekly reading.
+  const parsed: Record<string, UsageReadingTuple> = {};
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const usageResult = await withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd }));
+    if (usageResult.ok) Object.assign(parsed, parseAntigravityUsageJson(usageResult.stdout) ?? {});
+    const hasFiveHour = Object.keys(parsed).some((key) => key.endsWith("-5h"));
+    const hasWeekly = Object.keys(parsed).some((key) => key.endsWith("-weekly"));
+    if ((hasFiveHour && hasWeekly) || attempt === 1) break;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  if (Object.keys(parsed).length === 0) return null;
 
   const afterList = await runCli("orca", ["account", "list", "--json"]);
   if (!afterList.ok || !verifyActiveAntigravityIdentity(afterList.stdout, account)) {
