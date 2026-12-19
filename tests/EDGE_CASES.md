@@ -1,4 +1,4 @@
-# Orca Boop — Edge-Case Test Matrix
+# Bloopie — Edge-Case Test Matrix
 
 Covers every guard, timer, tier, active-hours/wake path, auto-switch gate, `explore()` filter/group/sort/hero rule, concurrency lock, and CLI/OS scheduler safety check.
 

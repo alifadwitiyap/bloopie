@@ -319,7 +319,7 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
 }
 
 export async function withTempCwd<T>(fn: (cwd: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "orca-boop-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bloopie-"));
   try {
     return await fn(dir);
   } finally {
@@ -464,7 +464,7 @@ export function createAdapter(
         undefined,
         options?.persistQuota,
       ).catch(() => {
-        console.warn(`Orca Boop could not save the ${id} quota snapshot`);
+        console.warn(`Bloopie could not save the ${id} quota snapshot`);
         return storedQuotaReadings(id);
       });
       const quotaReadings = mergeQuotaReadings(readings, snapshots);

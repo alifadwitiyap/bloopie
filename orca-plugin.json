@@ -2,14 +2,14 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "id": "boop",
   "publisher": "alifadwitiyap",
-  "name": "Orca Boop",
-  "version": "1.4.1",
+  "name": "Bloopie",
+  "version": "1.4.2",
   "description": "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
   "license": "MIT",
   "icon": "asset/icon.png",
   "cover": {
     "path": "asset/cover.webp",
-    "alt": "Orca Boop quota dashboard with swimming orca mascots"
+    "alt": "Bloopie quota dashboard with swimming orca mascots"
   },
   "engines": {
     "orca": ">=1.4.248"
@@ -44,7 +44,7 @@
     "panels": [
       {
         "id": "boop",
-        "title": "Orca Boop",
+        "title": "Bloopie",
         "entry": "dist/panel/index.html",
 
         "icon": "gauge"
@@ -53,34 +53,34 @@
     "commands": [
       {
         "id": "boop.boopAll",
-        "title": "Orca Boop: Boop All Idle Accounts"
+        "title": "Bloopie: Boop All Idle Accounts"
       },
       {
         "id": "boop.switchRecommended",
-        "title": "Orca Boop: Switch to Top Recommended Account"
+        "title": "Bloopie: Switch to Top Recommended Account"
       },
       {
         "id": "boop.refresh",
-        "title": "Orca Boop: Refresh Quotas"
+        "title": "Bloopie: Refresh Quotas"
       },
       {
         "id": "boop.toggleAuto",
-        "title": "Orca Boop: Toggle Auto-Boop"
+        "title": "Bloopie: Toggle Auto-Boop"
       },
       {
         "id": "boop.syncOsSchedule",
-        "title": "Orca Boop: Sync OS Scheduler"
+        "title": "Bloopie: Sync OS Scheduler"
       },
       {
         "id": "boop.open",
-        "title": "Orca Boop: Open Panel"
+        "title": "Bloopie: Open Panel"
       }
     ],
     "statusBarItems": [
       {
         "id": "boop",
         "icon": "gauge",
-        "text": "Boop",
+        "text": "Bloopie",
         "command": "boop.open"
       }
     ],

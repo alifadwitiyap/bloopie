@@ -5,7 +5,7 @@
 :root {
   color-scheme: light;
 
-  /* Orca Boop v2 flat marine tokens (light) */
+  /* Bloopie v2 flat marine tokens (light) */
   --ob-bg: #f1f7f8;
   --ob-card: #ffffff;
   --ob-muted: #e4eff1;
@@ -59,7 +59,7 @@
 .dark {
   color-scheme: dark;
 
-  /* Orca Boop v2 flat marine tokens (dark) */
+  /* Bloopie v2 flat marine tokens (dark) */
   --ob-bg: #09161f;
   --ob-card: #112532;
   --ob-muted: #1b3443;

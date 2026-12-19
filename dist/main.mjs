@@ -603,9 +603,11 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
-var WINDOWS_TASK_NAME = "OrcaBoop";
+var WINDOWS_TASK_NAME = "Bloopie";
+var LEGACY_WINDOWS_TASK_NAME = "OrcaBoop";
 var LAUNCHD_LABEL = "dev.orca.boop";
-var CRON_MARKER = "# orca-boop";
+var CRON_MARKER = "# bloopie";
+var LEGACY_CRON_MARKER = "# orca-boop";
 var defaultRun = async (file, args, options) => {
   if (options?.input !== void 0) {
     const { spawn: spawn2 } = await import("node:child_process");
@@ -664,7 +666,9 @@ function buildCronLine(options) {
   return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
 }
 function updateCrontab(existing, cronLine) {
-  const kept = existing.split(/\r?\n/).filter((line) => line.length > 0 && !line.trimEnd().endsWith(CRON_MARKER));
+  const kept = existing.split(/\r?\n/).filter(
+    (line) => line.length > 0 && !line.trimEnd().endsWith(CRON_MARKER) && !line.trimEnd().endsWith(LEGACY_CRON_MARKER)
+  );
   if (cronLine) kept.push(cronLine);
   return kept.length > 0 ? `${kept.join("\n")}
 ` : "";
@@ -713,8 +717,8 @@ function buildWindowsTaskArgs(options) {
   if (options.wake) {
     const script = [
       "$ErrorActionPreference = 'Stop'",
-      `$action = New-ScheduledTaskAction -Execute $env:ORCA_BOOP_NODE -Argument ('"' + $env:ORCA_BOOP_SCRIPT + '"')`,
-      "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:ORCA_BOOP_INTERVAL))",
+      `$action = New-ScheduledTaskAction -Execute $env:BLOOPIE_NODE -Argument ('"' + $env:BLOOPIE_SCRIPT + '"')`,
+      "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:BLOOPIE_INTERVAL))",
       "$settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable",
       `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`
     ].join("; ");
@@ -723,9 +727,9 @@ function buildWindowsTaskArgs(options) {
       args: ["-NoProfile", "-NonInteractive", "-Command", script],
       env: {
         ...process.env,
-        ORCA_BOOP_NODE: nodePath,
-        ORCA_BOOP_SCRIPT: options.scriptPath,
-        ORCA_BOOP_INTERVAL: String(interval)
+        BLOOPIE_NODE: nodePath,
+        BLOOPIE_SCRIPT: options.scriptPath,
+        BLOOPIE_INTERVAL: String(interval)
       }
     };
   }
@@ -761,6 +765,10 @@ async function syncOsSchedule(options, deps = {}) {
     })).stdout.trim() : process.execPath);
     const logPath = options.logPath ?? path.join(path.dirname(options.scriptPath), "cli-boop.log");
     if (platform === "win32") {
+      try {
+        await run("schtasks", ["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME]);
+      } catch {
+      }
       const cmd = buildWindowsTaskArgs({ ...options, nodePath, logPath });
       await run(cmd.file, cmd.args, cmd.env ? { env: cmd.env } : void 0);
       return { ok: true };
@@ -858,14 +866,14 @@ var orca_plugin_default = {
   $schema: "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   id: "boop",
   publisher: "alifadwitiyap",
-  name: "Orca Boop",
-  version: "1.4.1",
+  name: "Bloopie",
+  version: "1.4.2",
   description: "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
   license: "MIT",
   icon: "asset/icon.png",
   cover: {
     path: "asset/cover.webp",
-    alt: "Orca Boop quota dashboard with swimming orca mascots"
+    alt: "Bloopie quota dashboard with swimming orca mascots"
   },
   engines: {
     orca: ">=1.4.248"
@@ -900,7 +908,7 @@ var orca_plugin_default = {
     panels: [
       {
         id: "boop",
-        title: "Orca Boop",
+        title: "Bloopie",
         entry: "dist/panel/index.html",
         icon: "gauge"
       }
@@ -908,34 +916,34 @@ var orca_plugin_default = {
     commands: [
       {
         id: "boop.boopAll",
-        title: "Orca Boop: Boop All Idle Accounts"
+        title: "Bloopie: Boop All Idle Accounts"
       },
       {
         id: "boop.switchRecommended",
-        title: "Orca Boop: Switch to Top Recommended Account"
+        title: "Bloopie: Switch to Top Recommended Account"
       },
       {
         id: "boop.refresh",
-        title: "Orca Boop: Refresh Quotas"
+        title: "Bloopie: Refresh Quotas"
       },
       {
         id: "boop.toggleAuto",
-        title: "Orca Boop: Toggle Auto-Boop"
+        title: "Bloopie: Toggle Auto-Boop"
       },
       {
         id: "boop.syncOsSchedule",
-        title: "Orca Boop: Sync OS Scheduler"
+        title: "Bloopie: Sync OS Scheduler"
       },
       {
         id: "boop.open",
-        title: "Orca Boop: Open Panel"
+        title: "Bloopie: Open Panel"
       }
     ],
     statusBarItems: [
       {
         id: "boop",
         icon: "gauge",
-        text: "Boop",
+        text: "Bloopie",
         command: "boop.open"
       }
     ],
@@ -1195,14 +1203,15 @@ function defaultPersistedState() {
   };
 }
 function getStateDir(env = process.env, platform = process.platform) {
+  if (env.BLOOPIE_STATE_DIR) return env.BLOOPIE_STATE_DIR;
   if (env.ORCA_BOOP_STATE_DIR) return env.ORCA_BOOP_STATE_DIR;
   if (platform === "win32") {
-    return path2.join(env.LOCALAPPDATA ?? path2.join(homedir2(), "AppData", "Local"), "orca-boop");
+    return path2.join(env.LOCALAPPDATA ?? path2.join(homedir2(), "AppData", "Local"), "bloopie");
   }
   if (platform === "darwin") {
-    return path2.join(homedir2(), "Library", "Application Support", "orca-boop");
+    return path2.join(homedir2(), "Library", "Application Support", "bloopie");
   }
-  return path2.join(env.XDG_STATE_HOME ?? path2.join(homedir2(), ".local", "state"), "orca-boop");
+  return path2.join(env.XDG_STATE_HOME ?? path2.join(homedir2(), ".local", "state"), "bloopie");
 }
 function isStringArray(value) {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -1289,6 +1298,17 @@ async function loadDiskState(stateDir = getStateDir(), fallback = defaultPersist
     return sanitizePersistedState(JSON.parse(raw));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
+    if (stateDir.endsWith("bloopie")) {
+      const legacyDir = `${stateDir.slice(0, -"bloopie".length)}orca-boop`;
+      try {
+        const legacy = await readFile2(path2.join(legacyDir, "state.json"), "utf8");
+        const migrated = sanitizePersistedState(JSON.parse(legacy));
+        await atomicWriteJson(path2.join(stateDir, "state.json"), migrated);
+        return migrated;
+      } catch (legacyError) {
+        if (legacyError.code !== "ENOENT") throw legacyError;
+      }
+    }
     return fallback;
   }
 }
@@ -1970,7 +1990,7 @@ async function runCli(command, args, options = {}) {
   });
 }
 async function withTempCwd(fn) {
-  const dir = await mkdtemp(path4.join(os2.tmpdir(), "orca-boop-"));
+  const dir = await mkdtemp(path4.join(os2.tmpdir(), "bloopie-"));
   try {
     return await fn(dir);
   } finally {
@@ -2084,7 +2104,7 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
         void 0,
         options?.persistQuota
       ).catch(() => {
-        console.warn(`Orca Boop could not save the ${id} quota snapshot`);
+        console.warn(`Bloopie could not save the ${id} quota snapshot`);
         return storedQuotaReadings(id);
       });
       const quotaReadings = mergeQuotaReadings(readings, snapshots);
@@ -3111,7 +3131,7 @@ async function readCodexQuota(account, options = {}) {
           id: 1,
           method: "initialize",
           params: {
-            clientInfo: { name: "orca-boop", title: "Orca Boop", version: "1.4.0" },
+            clientInfo: { name: "bloopie", title: "Bloopie", version: "1.4.0" },
             capabilities: { experimentalApi: false }
           }
         });
@@ -3183,7 +3203,7 @@ function formatStatusBar(accounts, settings, now) {
     const resets = [best.fiveHourResetsAt, best.weeklyResetsAt].map((t) => t ? Date.parse(t) - now : NaN).filter((ms) => ms > 0);
     const suffix = best.bucket === "expiring_high_value" && resets.length ? ` (Reset ${Math.round(Math.min(...resets) / 6e4)}m)` : "";
     return {
-      text: `\u{1F525} Boop \xB7 Switch?${suffix}`,
+      text: `\u{1F525} Bloopie \xB7 Switch?${suffix}`,
       tone: "warning",
       tooltip: `Recommended for ${provider}: ${best.label}`
     };
@@ -3191,19 +3211,19 @@ function formatStatusBar(accounts, settings, now) {
   const idleCount = ranked.filter((a) => a.status === "idle").length;
   if (idleCount > 0) {
     return {
-      text: `\u{1FAE7} Boop \xB7 ${idleCount} idle`,
+      text: `\u{1FAE7} Bloopie \xB7 ${idleCount} idle`,
       tone: "neutral",
       tooltip: `${idleCount} account(s) have unstarted 5h windows`
     };
   }
   if (!ranked.length || ranked.some((a) => a.tier === "4"))
     return {
-      text: ranked.length ? "Boop \xB7 Check quotas" : "Boop \xB7 No accounts",
+      text: ranked.length ? "Bloopie \xB7 Check quotas" : "Bloopie \xB7 No accounts",
       tone: "neutral",
-      tooltip: "Open Orca Boop to review quotas"
+      tooltip: "Open Bloopie to review quotas"
     };
   return {
-    text: "\u{1FAE7} Boop \xB7 All active",
+    text: "\u{1FAE7} Bloopie \xB7 All active",
     tone: "success",
     tooltip: "All readable accounts are active and optimal"
   };
@@ -3405,7 +3425,7 @@ async function activate(orca) {
         );
         if (switchedKey && !foundWeekly) {
           await notify(
-            "Orca Boop",
+            "Bloopie",
             "Switched accounts, but weekly quota could not be verified.",
             "warning"
           );
@@ -3457,11 +3477,11 @@ async function activate(orca) {
       )) {
         const msg = `Auto-switched ${provider} to ${decision.to.label} (${decision.reason})`;
         logEvent(msg, "info");
-        await notify("Orca Boop \xB7 Account Switched", msg, "info");
+        await notify("Bloopie \xB7 Account Switched", msg, "info");
       } else {
         const msg = `Auto-switch failed for ${provider}: ${res.error ?? "unknown error"}`;
         logEvent(msg, "error");
-        await notify("Orca Boop \xB7 Switch Failed", msg, "error");
+        await notify("Bloopie \xB7 Switch Failed", msg, "error");
       }
     }
   }
@@ -3505,7 +3525,7 @@ async function activate(orca) {
           const summary = `Boop batch: ${booped} booped, ${accounts.length - booped - failed} skipped, ${failed} failed`;
           const level = failed ? "error" : "info";
           logEvent(summary, level);
-          await notify("Orca Boop", summary, level);
+          await notify("Bloopie", summary, level);
         }
       }
       if (!manualBatch) await runAutoSwitchLocked();
@@ -3525,7 +3545,7 @@ async function activate(orca) {
       await persist();
       emit();
       if (status === "failed") {
-        await notify("Orca Boop \xB7 Failed", `Failed to boop ${key}`, "error");
+        await notify("Bloopie \xB7 Failed", `Failed to boop ${key}`, "error");
       }
       if (status !== "booped") throw new Error(reason ?? "Boop skipped");
       return panelState();
@@ -3541,7 +3561,7 @@ async function activate(orca) {
       if (!res.ok) {
         const msg2 = `Switch failed for ${key}: ${res.error ?? "unknown error"}`;
         logEvent(msg2, "error");
-        await notify("Orca Boop \xB7 Switch Failed", msg2, "error");
+        await notify("Bloopie \xB7 Switch Failed", msg2, "error");
         await persist();
         emit();
         throw new Error(msg2);
@@ -3552,13 +3572,13 @@ async function activate(orca) {
         logEvent(message, "error");
         await persist();
         emit();
-        await notify("Orca Boop", message, "error");
+        await notify("Bloopie", message, "error");
         throw new Error(message);
       }
       const msg = `Switched ${target.provider} to ${target.label}`;
       if (target.provider === "antigravity") startQuotaRefresh(key);
       logEvent(msg, "info");
-      await notify("Orca Boop \xB7 Switched", msg, "info");
+      await notify("Bloopie \xB7 Switched", msg, "info");
       await persist();
       emit();
       return panelState();
@@ -3592,13 +3612,12 @@ async function activate(orca) {
         await fetchAllLocked();
         await persist();
         emit();
-        await notify("Orca Boop", `Dynamic boop fired for ${account.label}`, "info");
+        await notify("Bloopie", `Dynamic boop fired for ${account.label}`, "info");
         return "done";
       }
       await persist();
       emit();
-      if (status === "failed")
-        await notify("Orca Boop", `Boop failed for ${account.label}`, "error");
+      if (status === "failed") await notify("Bloopie", `Boop failed for ${account.label}`, "error");
       const stillOldReset = !!account.readError || account.fiveHourResetsAt === target.targetIso || account.weeklyResetsAt === target.targetIso;
       return stillOldReset && !context.isRetry ? "retry" : "done";
     });
@@ -3638,7 +3657,7 @@ async function activate(orca) {
       logEvent(message, result.ok ? "info" : "error");
       await persist();
       emit();
-      await notify("Orca Boop", message, result.ok ? "info" : "error");
+      await notify("Bloopie", message, result.ok ? "info" : "error");
       if (!result.ok) throw new Error(message);
       return panelState();
     });
@@ -3708,35 +3727,34 @@ async function activate(orca) {
     }),
     orca.commands.register("boop.boopAll", async () => {
       await refreshAll(false, true, true);
-      return "Orca Boop: finished booping eligible idle accounts";
+      return "Bloopie: finished booping eligible idle accounts";
     }),
     orca.commands.register("boop.switchRecommended", async () => {
       const view = explore(accounts, persisted.uiViewState, settings, Date.now());
-      if (!view.best) return "Orca Boop: no eligible recommended account";
+      if (!view.best) return "Bloopie: no eligible recommended account";
       await switchOne(accountKey(view.best));
-      return `Orca Boop: switched to ${view.best.label}`;
+      return `Bloopie: switched to ${view.best.label}`;
     }),
     orca.commands.register("boop.refresh", async () => {
       await refreshFromPanel();
       if (accountLoadError) return accountLoadError;
-      return `Orca Boop: refreshed ${accounts.length} account(s)`;
+      return `Bloopie: refreshed ${accounts.length} account(s)`;
     }),
     orca.commands.register("boop.toggleAuto", async () => {
       const next = !settings.autoBoopEnabled;
       await applySettingsPatch({ autoBoopEnabled: next });
-      return `Orca Boop: auto-boop ${next ? "enabled" : "disabled"}`;
+      return `Bloopie: auto-boop ${next ? "enabled" : "disabled"}`;
     }),
     orca.commands.register("boop.syncOsSchedule", async () => {
       await schedule(true);
-      return "Orca Boop: OS scheduler synced";
+      return "Bloopie: OS scheduler synced";
     }),
     orca.commands.register("boop.open", async () => {
-      await execFileAsync3(
-        "orca",
-        ["plugin", "open", "local.boop", "--panel", "boop", "--json"],
-        { windowsHide: true, timeout: 1e4 }
-      );
-      return "Orca Boop: panel opened";
+      await execFileAsync3("orca", ["plugin", "open", "local.boop", "--panel", "boop", "--json"], {
+        windowsHide: true,
+        timeout: 1e4
+      });
+      return "Bloopie: panel opened";
     })
   );
   activeCleanup = () => {

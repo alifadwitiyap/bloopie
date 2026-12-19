@@ -98,7 +98,7 @@ export function formatStatusBar(
         ? ` (Reset ${Math.round(Math.min(...resets) / 60_000)}m)`
         : "";
     return {
-      text: `🔥 Boop · Switch?${suffix}`,
+      text: `🔥 Bloopie · Switch?${suffix}`,
       tone: "warning",
       tooltip: `Recommended for ${provider}: ${best.label}`,
     };
@@ -107,19 +107,19 @@ export function formatStatusBar(
   const idleCount = ranked.filter((a) => a.status === "idle").length;
   if (idleCount > 0) {
     return {
-      text: `🫧 Boop · ${idleCount} idle`,
+      text: `🫧 Bloopie · ${idleCount} idle`,
       tone: "neutral",
       tooltip: `${idleCount} account(s) have unstarted 5h windows`,
     };
   }
   if (!ranked.length || ranked.some((a) => a.tier === "4"))
     return {
-      text: ranked.length ? "Boop · Check quotas" : "Boop · No accounts",
+      text: ranked.length ? "Bloopie · Check quotas" : "Bloopie · No accounts",
       tone: "neutral",
-      tooltip: "Open Orca Boop to review quotas",
+      tooltip: "Open Bloopie to review quotas",
     };
   return {
-    text: "🫧 Boop · All active",
+    text: "🫧 Bloopie · All active",
     tone: "success",
     tooltip: "All readable accounts are active and optimal",
   };
@@ -372,7 +372,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           );
           if (switchedKey && !foundWeekly) {
             await notify(
-              "Orca Boop",
+              "Bloopie",
               "Switched accounts, but weekly quota could not be verified.",
               "warning",
             );
@@ -430,11 +430,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ) {
         const msg = `Auto-switched ${provider} to ${decision.to.label} (${decision.reason})`;
         logEvent(msg, "info");
-        await notify("Orca Boop · Account Switched", msg, "info");
+        await notify("Bloopie · Account Switched", msg, "info");
       } else {
         const msg = `Auto-switch failed for ${provider}: ${res.error ?? "unknown error"}`;
         logEvent(msg, "error");
-        await notify("Orca Boop · Switch Failed", msg, "error");
+        await notify("Bloopie · Switch Failed", msg, "error");
       }
     }
   }
@@ -495,7 +495,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const summary = `Boop batch: ${booped} booped, ${accounts.length - booped - failed} skipped, ${failed} failed`;
           const level = failed ? "error" : "info";
           logEvent(summary, level);
-          await notify("Orca Boop", summary, level);
+          await notify("Bloopie", summary, level);
         }
       }
       if (!manualBatch) await runAutoSwitchLocked();
@@ -516,7 +516,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await persist();
       emit();
       if (status === "failed") {
-        await notify("Orca Boop · Failed", `Failed to boop ${key}`, "error");
+        await notify("Bloopie · Failed", `Failed to boop ${key}`, "error");
       }
       if (status !== "booped") throw new Error(reason ?? "Boop skipped");
       return panelState();
@@ -533,7 +533,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!res.ok) {
         const msg = `Switch failed for ${key}: ${res.error ?? "unknown error"}`;
         logEvent(msg, "error");
-        await notify("Orca Boop · Switch Failed", msg, "error");
+        await notify("Bloopie · Switch Failed", msg, "error");
         await persist();
         emit();
         throw new Error(msg);
@@ -544,13 +544,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         logEvent(message, "error");
         await persist();
         emit();
-        await notify("Orca Boop", message, "error");
+        await notify("Bloopie", message, "error");
         throw new Error(message);
       }
       const msg = `Switched ${target.provider} to ${target.label}`;
       if (target.provider === "antigravity") startQuotaRefresh(key);
       logEvent(msg, "info");
-      await notify("Orca Boop · Switched", msg, "info");
+      await notify("Bloopie · Switched", msg, "info");
       await persist();
       emit();
       return panelState();
@@ -595,13 +595,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await fetchAllLocked();
         await persist();
         emit();
-        await notify("Orca Boop", `Dynamic boop fired for ${account.label}`, "info");
+        await notify("Bloopie", `Dynamic boop fired for ${account.label}`, "info");
         return "done";
       }
       await persist();
       emit();
-      if (status === "failed")
-        await notify("Orca Boop", `Boop failed for ${account.label}`, "error");
+      if (status === "failed") await notify("Bloopie", `Boop failed for ${account.label}`, "error");
       const stillOldReset =
         !!account.readError ||
         account.fiveHourResetsAt === target.targetIso ||
@@ -652,7 +651,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       logEvent(message, result.ok ? "info" : "error");
       await persist();
       emit();
-      await notify("Orca Boop", message, result.ok ? "info" : "error");
+      await notify("Bloopie", message, result.ok ? "info" : "error");
       if (!result.ok) throw new Error(message);
       return panelState();
     });
@@ -731,35 +730,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
     orca.commands.register("boop.boopAll", async () => {
       await refreshAll(false, true, true);
-      return "Orca Boop: finished booping eligible idle accounts";
+      return "Bloopie: finished booping eligible idle accounts";
     }),
     orca.commands.register("boop.switchRecommended", async () => {
       const view = explore(accounts, persisted.uiViewState, settings, Date.now());
-      if (!view.best) return "Orca Boop: no eligible recommended account";
+      if (!view.best) return "Bloopie: no eligible recommended account";
       await switchOne(accountKey(view.best));
-      return `Orca Boop: switched to ${view.best.label}`;
+      return `Bloopie: switched to ${view.best.label}`;
     }),
     orca.commands.register("boop.refresh", async () => {
       await refreshFromPanel();
       if (accountLoadError) return accountLoadError;
-      return `Orca Boop: refreshed ${accounts.length} account(s)`;
+      return `Bloopie: refreshed ${accounts.length} account(s)`;
     }),
     orca.commands.register("boop.toggleAuto", async () => {
       const next = !settings.autoBoopEnabled;
       await applySettingsPatch({ autoBoopEnabled: next });
-      return `Orca Boop: auto-boop ${next ? "enabled" : "disabled"}`;
+      return `Bloopie: auto-boop ${next ? "enabled" : "disabled"}`;
     }),
     orca.commands.register("boop.syncOsSchedule", async () => {
       await schedule(true);
-      return "Orca Boop: OS scheduler synced";
+      return "Bloopie: OS scheduler synced";
     }),
     orca.commands.register("boop.open", async () => {
-      await execFileAsync(
-        "orca",
-        ["plugin", "open", "local.boop", "--panel", "boop", "--json"],
-        { windowsHide: true, timeout: 10_000 },
-      );
-      return "Orca Boop: panel opened";
+      await execFileAsync("orca", ["plugin", "open", "local.boop", "--panel", "boop", "--json"], {
+        windowsHide: true,
+        timeout: 10_000,
+      });
+      return "Bloopie: panel opened";
     }),
   );
 
