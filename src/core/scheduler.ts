@@ -105,6 +105,7 @@ export class DynamicScheduler {
   private pending = new Map<string, ResetTarget>();
   private pollHandle: unknown = null;
   private retries = new Map<string, ResetTarget>();
+  private armedSignature = "";
   private lastCheckAt: number;
   private stopped = false;
 
@@ -198,11 +199,12 @@ export class DynamicScheduler {
       this.clearTimeoutFn(handle);
     }
     this.timers.clear();
+    this.armedSignature = "";
   }
 
   private armTargets(): void {
-    this.clearTargets();
     if (!this.settings.autoBoopEnabled) {
+      this.clearTargets();
       this.retries.clear();
       this.pending.clear();
       return;
@@ -215,6 +217,23 @@ export class DynamicScheduler {
     }
     for (const target of targets)
       if (!this.pending.has(target.key)) this.pending.set(target.key, target);
+    const signature = [...this.pending.values(), ...this.retries.values()]
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((target) => `${target.key}|${target.targetIso}|${target.fireAt}`)
+      .join(";");
+    const nowForVerification = this.now();
+    const needsVerificationRearm = [...this.pending.values()].some(
+      (target) =>
+        Date.parse(target.targetIso) <= nowForVerification && target.fireAt > nowForVerification,
+    );
+    if (
+      !needsVerificationRearm &&
+      signature === this.armedSignature &&
+      this.timers.size === this.pending.size + this.retries.size
+    )
+      return;
+    this.clearTargets();
+    this.armedSignature = signature;
     for (const target of this.pending.values())
       if (!this.retries.has(target.key)) this.scheduleTarget(target, false);
     for (const retry of this.retries.values()) this.scheduleTarget(retry, true);
