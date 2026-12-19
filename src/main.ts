@@ -729,34 +729,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           throw new Error("Unknown action");
       }
     }),
-    orca.commands.register("orca-boop.boopAll", async () => {
+    orca.commands.register("boop.boopAll", async () => {
       await refreshAll(false, true, true);
       return "Orca Boop: finished booping eligible idle accounts";
     }),
-    orca.commands.register("orca-boop.switchRecommended", async () => {
+    orca.commands.register("boop.switchRecommended", async () => {
       const view = explore(accounts, persisted.uiViewState, settings, Date.now());
       if (!view.best) return "Orca Boop: no eligible recommended account";
       await switchOne(accountKey(view.best));
       return `Orca Boop: switched to ${view.best.label}`;
     }),
-    orca.commands.register("orca-boop.refresh", async () => {
+    orca.commands.register("boop.refresh", async () => {
       await refreshFromPanel();
       if (accountLoadError) return accountLoadError;
       return `Orca Boop: refreshed ${accounts.length} account(s)`;
     }),
-    orca.commands.register("orca-boop.toggleAuto", async () => {
+    orca.commands.register("boop.toggleAuto", async () => {
       const next = !settings.autoBoopEnabled;
       await applySettingsPatch({ autoBoopEnabled: next });
       return `Orca Boop: auto-boop ${next ? "enabled" : "disabled"}`;
     }),
-    orca.commands.register("orca-boop.syncOsSchedule", async () => {
+    orca.commands.register("boop.syncOsSchedule", async () => {
       await schedule(true);
       return "Orca Boop: OS scheduler synced";
     }),
-    orca.commands.register("orca-boop.open", async () => {
+    orca.commands.register("boop.open", async () => {
       await execFileAsync(
         "orca",
-        ["plugin", "open", "local.orca-boop", "--panel", "orca-boop", "--json"],
+        ["plugin", "open", "local.boop", "--panel", "boop", "--json"],
         { windowsHide: true, timeout: 10_000 },
       );
       return "Orca Boop: panel opened";

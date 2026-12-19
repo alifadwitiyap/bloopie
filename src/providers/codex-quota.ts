@@ -443,7 +443,7 @@ export async function readCodexQuota(
           id: 1,
           method: "initialize",
           params: {
-            clientInfo: { name: "orca-boop", title: "Orca Boop", version: "1.3.0" },
+            clientInfo: { name: "orca-boop", title: "Orca Boop", version: "1.4.0" },
             capabilities: { experimentalApi: false },
           },
         });

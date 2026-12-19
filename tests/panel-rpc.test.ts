@@ -4,7 +4,7 @@ import { requestPanelAction } from "../src/panel/app";
 import { defaultView, type PanelState } from "../src/shared/protocol";
 import { defaults } from "../src/shared/settings";
 
-const disconnected = new Error("[plugin:local.orca-boop] worker disconnected before responding");
+const disconnected = new Error("[plugin:local.boop] worker disconnected before responding");
 const state: PanelState = {
   accounts: [],
   settings: defaults,
@@ -16,7 +16,7 @@ const state: PanelState = {
 
 test("panel reads recover across a worker replacement", async () => {
   const wait = test.mock.fn(async (_ms: number) => {});
-  const errors = [disconnected, new Error("[plugin:local.orca-boop] worker is not running")];
+  const errors = [disconnected, new Error("[plugin:local.boop] worker is not running")];
   const request = test.mock.fn(async () => {
     const error = errors.shift();
     if (error) throw error;
