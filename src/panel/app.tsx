@@ -268,13 +268,17 @@ export function App() {
   const [view, setView] = useState<ViewState>(defaultView);
   const [loading, setLoading] = useState(true);
   const [now, setNow] = useState(() => Date.now());
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [localBusyAction, setBusyAction] = useState<string | null>(null);
+  const busyAction = localBusyAction ?? panelState.pendingAction ?? null;
   const [doneAction, setDoneAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [freshSince, setFreshSince] = useState(0);
   const [refreshRequested, setRefreshing] = useState(false);
-  const isRefreshing = refreshRequested || panelState.quotaRefreshing === true;
+  const isRefreshing =
+    refreshRequested ||
+    panelState.quotaRefreshing === true ||
+    panelState.pendingAction === "refresh";
   const [isVisible, setIsVisible] = useState(() =>
     typeof document === "undefined" ? true : document.visibilityState !== "hidden",
   );
@@ -304,6 +308,11 @@ export function App() {
     if (document.visibilityState !== "hidden") setNow(Date.now());
     accountsRef.current = next.accounts;
     quotaDeadlineRef.current = next.nextQuotaRefreshAt;
+    if (
+      viewPendingRef.current &&
+      JSON.stringify(next.uiViewState) === JSON.stringify(viewPendingRef.current)
+    )
+      viewPendingRef.current = null;
     if (syncView || (!hydratedRef.current && next.uiViewState) || !viewPendingRef.current) {
       if (next.uiViewState) {
         setView(sanitizeView(next.uiViewState));
@@ -327,7 +336,8 @@ export function App() {
         );
         if (!mounted.current) return null;
         applyServerState(next, action.type === "state");
-        if (actionId && document.visibilityState !== "hidden") flashDone(actionId);
+        if (actionId && !next.pendingAction && document.visibilityState !== "hidden")
+          flashDone(actionId);
         return next;
       } catch (err) {
         if (mounted.current) setErrorBanner(errorMessage(err, action.type));
@@ -514,8 +524,12 @@ export function App() {
       }
       void plugin
         .request("boop.action", { type: "view", view: nextView })
-        .then(() => {
-          if (viewPendingRef.current === nextView) viewPendingRef.current = null;
+        .then((next) => {
+          if (
+            viewPendingRef.current === nextView &&
+            JSON.stringify(next.uiViewState) === JSON.stringify(nextView)
+          )
+            viewPendingRef.current = null;
         })
         .catch((error) => {
           if (viewPendingRef.current === nextView) {

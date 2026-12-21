@@ -83,24 +83,30 @@ export function buildProviderSnapshots(options: BuildSnapshotsOptions): AccountQ
   }
 
   const activeId = providerEntry.activeAccountId ?? providerEntry.selectedAccountId ?? null;
-  const rateLimit = options.listResult.rateLimits[options.provider] ?? null;
-  const readingAccountId = rateLimit?.usageMetadata?.readingAccount?.accountId ?? null;
-  const rateLimitUpdatedMs = parseUpdatedAtMs(rateLimit?.updatedAt);
-  const rateLimitError =
-    rateLimit?.error ||
-    (options.provider === "antigravity" && rateLimit?.status && rateLimit.status !== "ok"
-      ? "Antigravity quota reading is unavailable"
-      : undefined);
-  const rateLimitIsFresh =
-    rateLimitUpdatedMs !== null &&
-    rateLimitUpdatedMs <= nowMs + 120000 &&
-    nowMs - rateLimitUpdatedMs <= maxAgeMs;
-  const weeklyLimitIsFresh =
-    rateLimitUpdatedMs !== null && nowMs - rateLimitUpdatedMs <= weeklyMaxAgeMs;
-
+  const providerLimit = options.listResult.rateLimits[options.provider] ?? null;
+  const accountLimits = options.listResult.accountRateLimits?.[options.provider];
   return providerEntry.accounts.map((account) => {
+    const direct =
+      providerLimit?.usageMetadata?.readingAccount?.accountId === account.id ? providerLimit : null;
+    const cached = accountLimits?.[account.id] ?? null;
+    const rateLimit =
+      (parseUpdatedAtMs(cached?.updatedAt) ?? 0) > (parseUpdatedAtMs(direct?.updatedAt) ?? 0)
+        ? cached
+        : (direct ?? cached);
+    const rateLimitUpdatedMs = parseUpdatedAtMs(rateLimit?.updatedAt);
+    const rateLimitError =
+      rateLimit?.error ||
+      (rateLimit?.status && rateLimit.status !== "ok" ? "Quota reading is unavailable" : undefined);
+    const rateLimitIsFresh =
+      rateLimitUpdatedMs !== null &&
+      rateLimitUpdatedMs <= nowMs + 120000 &&
+      nowMs - rateLimitUpdatedMs <= maxAgeMs;
+    const weeklyLimitIsFresh =
+      rateLimitIsFresh &&
+      rateLimitUpdatedMs !== null &&
+      nowMs - rateLimitUpdatedMs <= weeklyMaxAgeMs;
     const isReadingMatch =
-      rateLimit !== null && readingAccountId !== null && readingAccountId === account.id;
+      rateLimit !== null && rateLimit.usageMetadata?.readingAccount?.accountId === account.id;
     const lookupFallback = (
       windowName: string,
       ageMs = windowName.endsWith("weekly") ? weeklyMaxAgeMs : maxAgeMs,
@@ -148,7 +154,13 @@ export function buildProviderSnapshots(options: BuildSnapshotsOptions): AccountQ
       (weekly.usedPercent === null || (cachedWeekly.updatedAtMs ?? 0) >= (weekly.updatedAtMs ?? 0))
     )
       weekly = cachedWeekly;
-    if (readError === "Quota reading is stale" && (cachedFiveHour || cachedWeekly))
+    if (
+      readError &&
+      !options.listError &&
+      ((cachedFiveHour?.updatedAtMs ?? 0) > (rateLimitUpdatedMs ?? 0) ||
+        (cachedWeekly?.updatedAtMs ?? 0) > (rateLimitUpdatedMs ?? 0) ||
+        (readError === "Quota reading is stale" && (cachedFiveHour || cachedWeekly)))
+    )
       readError = undefined;
 
     const matchingRateLimit =

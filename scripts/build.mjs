@@ -4,6 +4,8 @@ import { build } from "esbuild";
 
 const node = {
   bundle: true,
+  jsx: "automatic",
+  jsxImportSource: "preact",
   platform: "node",
   packages: "external",
   format: "esm",
@@ -28,6 +30,8 @@ if (process.argv[2] === "test") {
     build({
       entryPoints: ["src/panel/app.tsx"],
       bundle: true,
+      jsx: "automatic",
+      jsxImportSource: "preact",
       format: "esm",
       target: "es2022",
       minify: true,

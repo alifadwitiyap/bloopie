@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import type { OrcaWorkerApi } from "orca/worker";
 import { explore } from "../src/core/explore";
@@ -11,6 +11,7 @@ import {
   buildCronLine,
   buildLaunchdPlist,
   buildWindowsTaskArgs,
+  isOsScheduleEnabled,
   syncOsSchedule,
   updateCrontab,
 } from "../src/core/os-scheduler";
@@ -25,12 +26,15 @@ import { claude } from "../src/providers/claude";
 import { codex } from "../src/providers/codex";
 import {
   buildProviderSnapshots,
+  getOrcaDataRoot,
+  isSafeAccountId,
   lookupFallbackWindow,
   mergeQuotaReadings,
   parseAccountListJson,
   parseUsageReadingsJson,
   type RawAccountListResult,
   readAntigravitySnapshots,
+  runCli,
   saveQuotaProbe,
 } from "../src/providers/orca-accounts";
 import { type Action, defaultView, type PanelState } from "../src/shared/protocol";
@@ -77,6 +81,110 @@ test("Orca scalar settings and provider maps round trip and reject malformed val
     { providerCustomArgs: { claude: "--args" } },
   ])
     assert.throws(() => parseSettings(raw));
+});
+
+test("CLI invocation preserves special characters without a shell", async () => {
+  const value = 'space & % ! " ^ $ (hello)';
+  const result = await runCli(process.execPath, [
+    "-e",
+    "process.stdout.write(process.argv[1])",
+    value,
+  ]);
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, value);
+});
+
+test("Windows npm provider launchers run their JS entry through Node", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop npm space-"));
+  const entry = join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
+  await mkdir(dirname(entry), { recursive: true });
+  await writeFile(entry, "process.stdout.write(process.argv[2]);");
+  const previousPath = process.env.PATH;
+  process.env.PATH = [dir, dirname(process.execPath)].join(delimiter);
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const result = await runCli("codex", ["hello & %PATH% !"]);
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, "hello & %PATH% !");
+});
+
+test("Linux uses the actual Orca data directory and honors host overrides", () => {
+  assert.equal(
+    getOrcaDataRoot("linux", { XDG_CONFIG_HOME: "/config" }, "/home/user"),
+    join("/config", "orca"),
+  );
+  assert.equal(
+    getOrcaDataRoot("linux", { ORCA_USER_DATA_PATH: "/custom/orca" }, "/home/user"),
+    "/custom/orca",
+  );
+});
+
+test("Managed account IDs cannot escape Windows or Linux profile directories", () => {
+  for (const invalid of [
+    "..",
+    "../a",
+    "a/b",
+    "a\\b",
+    "a:stream",
+    "a|b",
+    "CON",
+    "NUL.txt",
+    "trailing.",
+    "trailing ",
+  ])
+    assert.equal(isSafeAccountId(invalid), false);
+  assert.equal(isSafeAccountId("65f5e246-7636-4c49-a0ba-70540e04a3a2"), true);
+});
+
+test("Orca native per-account readings are scoped to the correct account", () => {
+  const reading = {
+    updatedAt: now,
+    status: "ok",
+    session: { usedPercent: 20 },
+    weekly: { usedPercent: 40 },
+  };
+  const listResult = parseAccountListJson(
+    JSON.stringify({
+      ok: true,
+      result: {
+        codex: { accounts: [{ id: "a" }, { id: "b" }, { id: "c" }], activeAccountId: "a" },
+        antigravity: { accounts: [{ id: "g" }], activeAccountId: "g" },
+        rateLimits: {
+          codex: { ...reading, usageMetadata: { readingAccount: { accountId: "a" } } },
+          inactiveCodexAccounts: [
+            {
+              accountId: "b",
+              rateLimits: { ...reading, usageMetadata: { readingAccount: { accountId: "b" } } },
+            },
+            {
+              accountId: "c",
+              rateLimits: { ...reading, usageMetadata: { readingAccount: { accountId: "b" } } },
+            },
+          ],
+          antigravityAccounts: [{ accountId: "g", rateLimits: reading }],
+        },
+      },
+    }),
+  );
+  const snapshots = (provider: string) =>
+    buildProviderSnapshots({
+      provider,
+      listResult,
+      readings: null,
+      availableModels: [],
+      nowMs: now,
+      resolveProfileDir: () => undefined,
+    });
+  assert.deepEqual(
+    snapshots("codex").map((a) => a.weeklyRemainingPercent),
+    [60, 60, null],
+  );
+  assert.equal(snapshots("antigravity")[0].weeklyRemainingPercent, 60);
 });
 
 test("Only the reading account gets live quota. History is scoped, in seconds, and expires", () => {
@@ -504,6 +612,64 @@ test("OS schedule uses quoted paths, removes only its entry and never overwrites
   assert.deepEqual(calls, ["-l"]);
 });
 
+test("Linux cron uses a short launcher even with a long desktop PATH", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop-cron-"));
+  const previous = process.env.PATH;
+  process.env.PATH = Array(200).fill("/directory with spaces").join(":");
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  let crontab = "0 0 * * * existing\n";
+  const options = {
+    enabled: true,
+    nodePath: process.execPath,
+    scriptPath: join(dir, "cli.mjs"),
+    logPath: join(dir, "log"),
+    intervalMinutes: 10,
+  };
+  const deps = {
+    platform: "linux" as const,
+    async run(_file: string, args: string[], options?: { input?: string }) {
+      if (args[0] === "-l") return crontab;
+      crontab = options?.input ?? "";
+      return "";
+    },
+  };
+  assert.equal((await syncOsSchedule(options, deps)).ok, true);
+  assert.ok(crontab.length < 1000);
+  assert.match(crontab, /cron-launch\.sh/);
+  assert.ok((await readFile(join(dir, "cron-launch.sh"), "utf8")).includes(process.env.PATH));
+  assert.equal(await isOsScheduleEnabled(deps), true);
+  assert.equal((await syncOsSchedule({ ...options, enabled: false }, deps)).ok, true);
+  assert.equal(crontab, "0 0 * * * existing\n");
+  await assert.rejects(readFile(join(dir, "cron-launch.sh")));
+});
+
+test("Windows runner creates and removes a native Task Scheduler job", {
+  skip: process.platform !== "win32" || process.env.GITHUB_ACTIONS !== "true",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop schedule space-"));
+  const options = {
+    enabled: true,
+    nodePath: process.execPath,
+    scriptPath: join(dir, "noop.mjs"),
+    intervalMinutes: 60,
+  };
+  await writeFile(options.scriptPath, "// no-op test job");
+  t.after(async () => {
+    await syncOsSchedule({ ...options, enabled: false });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const created = await syncOsSchedule(options);
+  assert.equal(created.ok, true, created.error);
+  assert.equal(await isOsScheduleEnabled(), true);
+  const removed = await syncOsSchedule({ ...options, enabled: false });
+  assert.equal(removed.ok, true, removed.error);
+  assert.equal(await isOsScheduleEnabled(), false);
+});
+
 test("worker RPC persists view and metadata, blocks duplicate boops, and refreshes after switch", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "orca-boop-test-"));
   const old = process.env.ORCA_BOOP_STATE_DIR;
@@ -551,27 +717,30 @@ test("worker RPC persists view and metadata, blocks duplicate boops, and refresh
   const writes: Record<string, unknown> = {};
   const noop = () => ({ dispose() {} });
   await withDiskLock(dir, async () => {
-    await activate({
-      host: { call: async () => ({}) },
-      events: { on: noop },
-      commands: { register: noop },
-      storage: { get: async () => undefined, set: async () => {} },
-      settings: {
-        set: async (k: string, v: unknown) => {
-          writes[k] = v;
+    await activate(
+      {
+        host: { call: async () => ({}) },
+        events: { on: noop },
+        commands: { register: noop },
+        storage: { get: async () => undefined, set: async () => {} },
+        settings: {
+          set: async (k: string, v: unknown) => {
+            writes[k] = v;
+          },
+          get: async () => ({ autoBoopEnabled: false }),
+          onDidChange: noop,
         },
-        get: async () => ({ autoBoopEnabled: false }),
-        onDidChange: noop,
-      },
-      panels: {
-        handle(_: string, fn: typeof request) {
-          request = fn;
-          return noop();
+        panels: {
+          handle(_: string, fn: typeof request) {
+            request = fn;
+            return noop();
+          },
+          post: noop,
         },
-        post: noop,
-      },
-      log: noop,
-    } as unknown as OrcaWorkerApi);
+        log: noop,
+      } as unknown as OrcaWorkerApi,
+      async () => false,
+    );
     assert.equal((await request({ type: "state" })).accounts.length, 1);
     failFetch = true;
     const degraded = await request({ type: "refresh" });

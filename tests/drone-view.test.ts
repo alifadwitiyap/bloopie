@@ -251,8 +251,8 @@ test("weekly unverified stays unverified even with historical percentage", () =>
   assert.doesNotMatch(droneText, /77%/);
 
   const cardText = textOf(renderCard(ag));
-  assert.match(cardText, /Next Dive #2/);
-  assert.match(cardText, /Wk --/);
+  assert.match(cardText, /Manual backup/);
+  assert.match(cardText, /Weekly unverified/);
   assert.doesNotMatch(cardText, /77%/);
 });
 
@@ -389,15 +389,15 @@ test("HeroCard renders single-provider detail separated from Drone View with no 
   const codexDetail = renderCard(codexHero);
   assert.equal(findAll(codexDetail, (n) => n.type === "h2").length, 1);
   assert.match(textOf(codexDetail), /Codex/);
-  assert.doesNotMatch(textOf(codexDetail), /Next Dive #2/);
+  assert.match(textOf(codexDetail), /No backup pick/);
   assert.doesNotMatch(textOf(codexDetail), /AG Idle Verified/);
   assert.equal(findAll(codexDetail, (n) => n.props["aria-label"] === "Drone View").length, 0);
 
   const agDetail = renderCard(agHero);
   assert.equal(findAll(agDetail, (n) => n.type === "h2").length, 1);
   assert.match(textOf(agDetail), /Google Antigravity/);
-  assert.match(textOf(agDetail), /Next Dive #2/);
-  assert.match(textOf(agDetail), /5h 100% · Wk/);
+  assert.match(textOf(agDetail), /Manual backup/);
+  assert.match(textOf(agDetail), /5h 100% left Window idle/);
   assert.doesNotMatch(textOf(agDetail), /Codex One/);
 });
 
@@ -426,12 +426,14 @@ test("HeroCard shows 5h and Weekly per window for active and distinct King, avoi
 
   const distinctTree = renderCard(makeHero("codex", { active, king }));
   const distinctText = textOf(distinctTree);
-  assert.match(distinctText, /5h 42%/);
+  assert.match(distinctText, /5h 42% left/);
   assert.match(distinctText, /resets in 1h 30m/);
-  assert.match(distinctText, /Wk 78% 2d 0h/);
-  assert.match(distinctText, /5h 91%/);
+  assert.match(distinctText, /Weekly 78% left/);
+  assert.match(distinctText, /resets in 2d 0h/);
+  assert.match(distinctText, /5h 91% left/);
   assert.match(distinctText, /resets in 45m/);
-  assert.match(distinctText, /Wk 64% 3d 0h/);
+  assert.match(distinctText, /Weekly 64% left/);
+  assert.match(distinctText, /resets in 3d 0h/);
   assert.match(distinctText, /Switch to Orca King/);
 
   const activeEmailNode = findAll(
@@ -447,13 +449,12 @@ test("HeroCard shows 5h and Weekly per window for active and distinct King, avoi
 
   const sameTree = renderCard(makeHero("codex", { active, king: active }));
   const sameText = textOf(sameTree);
-  assert.equal((sameText.match(/5h 42%/g) ?? []).length, 1);
-  assert.equal((sameText.match(/Wk 78%/g) ?? []).length, 1);
-  assert.match(sameText, /Swimming Now 👑 Orca King/);
-  assert.doesNotMatch(sameText, /Switch to Orca King/);
+  assert.equal((sameText.match(/5h 42% left/g) ?? []).length, 1);
+  assert.equal((sameText.match(/Weekly 78% left/g) ?? []).length, 1);
+  assert.match(sameText, /Swimming Now.*Orca King/);
 });
 
-test("HeroCard keeps historical percentages out of current quota and shows independent timers", () => {
+test("HeroCard labels historical weekly quota as Last read, unverified when missing, and keeps independent resets", () => {
   const activeHistory = ranked({
     provider: "antigravity",
     accountId: "ag-hist",
@@ -482,12 +483,15 @@ test("HeroCard keeps historical percentages out of current quota and shows indep
 
   const tree = renderCard(makeHero("antigravity", { active: activeHistory, king: kingNoReset }));
   const text = textOf(tree);
-  assert.match(text, /Wk -- 1d 0h/);
-  assert.match(text, /5h 80% resets in 1h 0m Wk --/);
-  assert.doesNotMatch(text, /66%|88%/);
+  assert.match(text, /Weekly 66% resets in 1d 0h Last read 2h ago/);
+  assert.doesNotMatch(text, /66% left/);
+  assert.match(text, /resets in 1d 0h/);
+  assert.match(text, /Weekly unverified/);
+  assert.doesNotMatch(text, /88%/);
+  assert.match(text, /resets in 2d 2h/);
 });
 
-test("HeroCard shows compact Next Dive quotas without substituting historical percentages", () => {
+test("HeroCard shows quota rows for Next Dive #2, handles idle backup history, and avoids duplicate Weekly unverified copy", () => {
   const active = ranked({
     provider: "antigravity",
     accountId: "ag-active",
@@ -515,8 +519,12 @@ test("HeroCard shows compact Next Dive quotas without substituting historical pe
   const histText = textOf(
     renderCard(makeHero("antigravity", { active, king: active, next: idleWithHistory })),
   );
-  assert.match(histText, /Next Dive #2 🌊 Switch AG Idle History 5h 100% · Wk --/);
-  assert.doesNotMatch(histText, /48%/);
+  assert.match(histText, /Manual backup/);
+  assert.match(histText, /5h 100% left Window idle/);
+  assert.match(histText, /Weekly 48% resets in 2d 0h Last read 3h ago/);
+  assert.match(histText, /resets in 2d 0h/);
+  assert.doesNotMatch(histText, /48% left/);
+  assert.doesNotMatch(histText, /Weekly unverified/);
 
   const idleNoHistory = ranked({
     provider: "antigravity",
@@ -531,9 +539,9 @@ test("HeroCard shows compact Next Dive quotas without substituting historical pe
   const noneText = textOf(
     renderCard(makeHero("antigravity", { active, king: active, next: idleNoHistory })),
   );
-  assert.match(noneText, /Next Dive #2/);
-  assert.match(noneText, /5h 100% · Wk/);
-  assert.equal((noneText.match(/Wk --/g) ?? []).length, 1);
+  assert.match(noneText, /Manual backup/);
+  assert.match(noneText, /5h 100% left Window idle/);
+  assert.equal((noneText.match(/Weekly unverified/g) ?? []).length, 1);
 
   const readyBackup = ranked({
     provider: "antigravity",
@@ -547,18 +555,22 @@ test("HeroCard shows compact Next Dive quotas without substituting historical pe
   const readyText = textOf(
     renderCard(makeHero("antigravity", { active, king: active, next: readyBackup })),
   );
-  assert.match(readyText, /Next Dive #2 🌊 Switch AG Ready 5h 63% · Wk 72%/);
+  assert.match(readyText, /5h 63% left/);
+  assert.match(readyText, /resets in 30m/);
+  assert.match(readyText, /Weekly 72% left/);
+  assert.match(readyText, /resets in 3d 0h/);
+  assert.doesNotMatch(readyText, /Manual backup/);
 
   const idleUnknownUsage = { ...idleNoHistory, fiveHourUsedPercent: null };
   const unknownUsageText = textOf(
     renderCard(makeHero("antigravity", { active, king: active, next: idleUnknownUsage })),
   );
-  assert.match(unknownUsageText, /Next Dive #2/);
+  assert.match(unknownUsageText, /Manual backup/);
   assert.doesNotMatch(unknownUsageText, /Window idle/);
 
-  const { heroes } = computeProviderHeroes([active], defaults, now);
-  assert.equal(heroes[0].next, undefined);
-  const singleText = textOf(renderCard(heroes[0]));
-  assert.equal((singleText.match(/5h 70%/g) ?? []).length, 1);
-  assert.equal((singleText.match(/Wk 80%/g) ?? []).length, 1);
+  const duplicateBackupText = textOf(
+    renderCard(makeHero("antigravity", { active, king: active, next: active })),
+  );
+  assert.equal((duplicateBackupText.match(/5h 70% left/g) ?? []).length, 1);
+  assert.equal((duplicateBackupText.match(/Weekly 80% left/g) ?? []).length, 1);
 });

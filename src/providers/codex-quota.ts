@@ -8,6 +8,7 @@ import {
   verifyProfileDir,
   withTempCwd,
 } from "./orca-accounts";
+import { resolveCliInvocation } from "./orca-cli";
 import type { AccountQuotaSnapshot } from "./types";
 
 export const DEFAULT_CODEX_QUOTA_TIMEOUT_MS = 10_000;
@@ -277,6 +278,10 @@ export async function readCodexQuota(
   const observedAtSeconds = Math.floor((options.nowMs ?? Date.now()) / 1000);
   const env = buildCodexProbeEnv(profileDir, options.env ?? process.env);
   const command = options.command ?? "codex";
+  const invocation = options.spawnProcess
+    ? { executable: command, prefix: [] }
+    : await resolveCliInvocation(command);
+  if (!invocation) return null;
   const spawnFn = options.spawnProcess ?? spawn;
 
   try {
@@ -338,12 +343,16 @@ export async function readCodexQuota(
         const timer = setTimeout(() => finish(null), timeoutMs);
 
         try {
-          child = spawnFn(command, ["app-server", "--listen", "stdio://"], {
-            cwd,
-            env,
-            stdio: ["pipe", "pipe", "pipe"],
-            windowsHide: true,
-          });
+          child = spawnFn(
+            invocation.executable,
+            [...invocation.prefix, "app-server", "--listen", "stdio://"],
+            {
+              cwd,
+              env,
+              stdio: ["pipe", "pipe", "pipe"],
+              windowsHide: true,
+            },
+          );
         } catch {
           finish(null);
           return;

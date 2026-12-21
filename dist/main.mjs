@@ -1,8 +1,6 @@
 // src/main.ts
-import { execFile as execFile4 } from "node:child_process";
 import path6 from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify as promisify3 } from "node:util";
 
 // src/core/guard.ts
 var IDLE_RESET_THRESHOLD_MS = 299 * 6e4;
@@ -630,6 +628,13 @@ var defaultRun = async (file, args, options) => {
         if (code === 0) resolve(stdout2);
         else reject(new Error(`${file} exited ${code}: ${stderr.trim() || stdout2.trim()}`));
       });
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`${file} timed out`));
+      }, 15e3);
+      child.once("close", () => clearTimeout(timer));
+      child.once("error", () => clearTimeout(timer));
+      child.stdin.on("error", reject);
       child.stdin.end(options.input, "utf8");
     });
   }
@@ -652,8 +657,11 @@ function clampInterval(minutes) {
   }
   return minutes;
 }
+function shellQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
 function posixQuote(value) {
-  return `'${value.replaceAll("'", "'\\''").replaceAll("%", "\\%")}'`;
+  return shellQuote(value).replaceAll("%", "\\%");
 }
 function xmlEscape(value) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
@@ -808,14 +816,53 @@ async function syncOsSchedule(options, deps = {}) {
     } catch (error) {
       if (!/no crontab for /i.test(String(error))) throw error;
     }
-    const line = options.enabled ? buildCronLine({
-      intervalMinutes: options.intervalMinutes,
-      nodePath,
-      scriptPath: options.scriptPath,
-      logPath
-    }) : null;
+    const launcher = path.join(path.dirname(logPath), "cron-launch.sh");
+    let line = null;
+    if (options.enabled) {
+      for (const [label, value] of Object.entries({
+        node: nodePath,
+        script: options.scriptPath,
+        log: logPath
+      }))
+        assertSafePath(value, label);
+      const environment = [
+        "PATH",
+        "ORCA_USER_DATA_PATH",
+        "ORCA_BOOP_STATE_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME"
+      ].flatMap((name) => {
+        const value = process.env[name];
+        if (!value) return [];
+        assertSafePath(value, name);
+        return [`export ${name}=${shellQuote(value)}`];
+      });
+      await ensureDir(path.dirname(launcher));
+      await writeText(
+        launcher,
+        [
+          "#!/bin/sh",
+          ...environment,
+          `exec ${shellQuote(nodePath)} ${shellQuote(options.scriptPath)}`,
+          ""
+        ].join("\n")
+      );
+      line = buildCronLine({
+        intervalMinutes: options.intervalMinutes,
+        nodePath: "/bin/sh",
+        scriptPath: launcher,
+        logPath
+      });
+    }
     const updated = updateCrontab(existing, line);
     await run("crontab", ["-"], { input: updated });
+    if (!options.enabled) {
+      try {
+        await removeFile(launcher);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -837,7 +884,7 @@ async function isOsScheduleEnabled(deps = {}) {
       return text.includes(LAUNCHD_LABEL);
     }
     const crontab = await run("crontab", ["-l"]);
-    return crontab.includes(CRON_MARKER);
+    return crontab.split(/\r?\n/).some((line) => line.trimEnd().endsWith(CRON_MARKER));
   } catch {
     return false;
   }
@@ -845,7 +892,7 @@ async function isOsScheduleEnabled(deps = {}) {
 
 // src/providers/orca-cli.ts
 import { execFile as execFile2 } from "node:child_process";
-import { constants, existsSync, statSync } from "node:fs";
+import { constants, realpathSync, statSync } from "node:fs";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import os2 from "node:os";
 import path4 from "node:path";
@@ -1420,18 +1467,22 @@ function parseUpdatedAtMs(value) {
   return null;
 }
 function getOrcaDataRoot(platform = process.platform, env = process.env, homeDir = os.homedir()) {
+  if (env.ORCA_USER_DATA_PATH && path3.isAbsolute(env.ORCA_USER_DATA_PATH))
+    return env.ORCA_USER_DATA_PATH;
   if (platform === "win32") {
     return env.APPDATA ? path3.join(env.APPDATA, "Orca") : path3.join(homeDir, "AppData", "Roaming", "Orca");
   }
   if (platform === "darwin") {
     return path3.join(homeDir, "Library", "Application Support", "Orca");
   }
-  return env.XDG_CONFIG_HOME ? path3.join(env.XDG_CONFIG_HOME, "Orca") : path3.join(homeDir, ".config", "Orca");
+  return env.XDG_CONFIG_HOME ? path3.join(env.XDG_CONFIG_HOME, "orca") : path3.join(homeDir, ".config", "orca");
 }
 function isSafeAccountId(accountId) {
   if (!accountId || accountId.length > 200) return false;
   if (accountId.startsWith("-")) return false;
-  if (accountId.includes("\0") || accountId.includes("/") || accountId.includes("\\")) return false;
+  if (/[<>:"/\\|?*]/.test(accountId) || /[. ]$/.test(accountId) || [...accountId].some((character) => character.charCodeAt(0) < 32))
+    return false;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(accountId)) return false;
   if (accountId === "." || accountId === ".." || accountId.includes("..")) return false;
   return true;
 }
@@ -1555,22 +1606,31 @@ async function saveQuotaProbe(account, windows, stateDir = getStateDir()) {
 }
 async function readProviderSnapshots(providerId, list, stateDir = getStateDir(), nowMs = Date.now(), persist = true) {
   const provider = list.providers[providerId];
-  const accountId = provider?.activeAccountId;
-  const limit = list.rateLimits[providerId];
-  const updated = parseUpdatedAtMs(limit?.updatedAt);
-  if (!persist || !accountId || accountId.includes("|") || !provider.accounts.some((account) => account.id === accountId) || limit?.usageMetadata?.readingAccount?.accountId !== accountId || limit.error || limit.status && limit.status !== "ok" || updated === null || updated > nowMs + 12e4 || nowMs - updated > DEFAULT_READING_MAX_AGE_MS)
-    return storedQuotaReadings(providerId, stateDir);
-  const windows = new Map(limit.buckets?.map((bucket) => [bucket.id, bucket]));
-  windows.set("session", { id: "session", ...limit.session });
-  windows.set("weekly", { id: "weekly", ...limit.weekly });
-  const points = {};
-  for (const [name, window] of windows) {
-    const used = normalizeUsedPercent(window.usedPercent);
-    const reset = window.resetsAt ?? null;
-    if (used === null || reset !== null && epochToIso(reset, "ms") === null) continue;
-    points[name] = [updated / 1e3, used, reset === null ? null : reset / 1e3];
+  if (!persist || !provider) return storedQuotaReadings(providerId, stateDir);
+  const direct = list.rateLimits[providerId];
+  let snapshots = await storedQuotaReadings(providerId, stateDir);
+  for (const account of provider.accounts) {
+    const accountId = account.id;
+    if (!isSafeAccountId(accountId) || accountId.includes("|")) continue;
+    const cached = list.accountRateLimits?.[providerId]?.[accountId];
+    const current = provider.activeAccountId === accountId && direct?.usageMetadata?.readingAccount?.accountId === accountId ? direct : void 0;
+    const limit = (parseUpdatedAtMs(cached?.updatedAt) ?? 0) > (parseUpdatedAtMs(current?.updatedAt) ?? 0) ? cached : current ?? cached;
+    const updated = parseUpdatedAtMs(limit?.updatedAt);
+    if (!limit || limit.usageMetadata?.readingAccount?.accountId !== accountId || limit.error || limit.status && limit.status !== "ok" || updated === null || updated > nowMs + 12e4 || nowMs - updated > DEFAULT_READING_MAX_AGE_MS)
+      continue;
+    const windows = new Map(limit.buckets?.map((bucket) => [bucket.id, bucket]));
+    windows.set("session", { id: "session", ...limit.session });
+    windows.set("weekly", { id: "weekly", ...limit.weekly });
+    const points = {};
+    for (const [name, window] of windows) {
+      const used = normalizeUsedPercent(window.usedPercent);
+      const reset = window.resetsAt ?? null;
+      if (used === null || reset !== null && epochToIso(reset, "ms") === null) continue;
+      points[name] = [updated / 1e3, used, reset === null ? null : reset / 1e3];
+    }
+    snapshots = await storedQuotaReadings(providerId, stateDir, accountId, points);
   }
-  return storedQuotaReadings(providerId, stateDir, accountId, points);
+  return snapshots;
 }
 function mergeQuotaReadings(history, snapshots) {
   const series = { ...history?.series };
@@ -1621,14 +1681,17 @@ function buildProviderSnapshots(options) {
     return [];
   }
   const activeId = providerEntry.activeAccountId ?? providerEntry.selectedAccountId ?? null;
-  const rateLimit = options.listResult.rateLimits[options.provider] ?? null;
-  const readingAccountId = rateLimit?.usageMetadata?.readingAccount?.accountId ?? null;
-  const rateLimitUpdatedMs = parseUpdatedAtMs(rateLimit?.updatedAt);
-  const rateLimitError = rateLimit?.error || (options.provider === "antigravity" && rateLimit?.status && rateLimit.status !== "ok" ? "Antigravity quota reading is unavailable" : void 0);
-  const rateLimitIsFresh = rateLimitUpdatedMs !== null && rateLimitUpdatedMs <= nowMs + 12e4 && nowMs - rateLimitUpdatedMs <= maxAgeMs;
-  const weeklyLimitIsFresh = rateLimitUpdatedMs !== null && nowMs - rateLimitUpdatedMs <= weeklyMaxAgeMs;
+  const providerLimit = options.listResult.rateLimits[options.provider] ?? null;
+  const accountLimits = options.listResult.accountRateLimits?.[options.provider];
   return providerEntry.accounts.map((account) => {
-    const isReadingMatch = rateLimit !== null && readingAccountId !== null && readingAccountId === account.id;
+    const direct = providerLimit?.usageMetadata?.readingAccount?.accountId === account.id ? providerLimit : null;
+    const cached = accountLimits?.[account.id] ?? null;
+    const rateLimit = (parseUpdatedAtMs(cached?.updatedAt) ?? 0) > (parseUpdatedAtMs(direct?.updatedAt) ?? 0) ? cached : direct ?? cached;
+    const rateLimitUpdatedMs = parseUpdatedAtMs(rateLimit?.updatedAt);
+    const rateLimitError = rateLimit?.error || (rateLimit?.status && rateLimit.status !== "ok" ? "Quota reading is unavailable" : void 0);
+    const rateLimitIsFresh = rateLimitUpdatedMs !== null && rateLimitUpdatedMs <= nowMs + 12e4 && nowMs - rateLimitUpdatedMs <= maxAgeMs;
+    const weeklyLimitIsFresh = rateLimitIsFresh && rateLimitUpdatedMs !== null && nowMs - rateLimitUpdatedMs <= weeklyMaxAgeMs;
+    const isReadingMatch = rateLimit !== null && rateLimit.usageMetadata?.readingAccount?.accountId === account.id;
     const lookupFallback = (windowName, ageMs = windowName.endsWith("weekly") ? weeklyMaxAgeMs : maxAgeMs) => lookupFallbackWindow(
       options.readings,
       options.provider,
@@ -1662,7 +1725,7 @@ function buildProviderSnapshots(options) {
       fiveHour = cachedFiveHour;
     if (cachedWeekly && (weekly.usedPercent === null || (cachedWeekly.updatedAtMs ?? 0) >= (weekly.updatedAtMs ?? 0)))
       weekly = cachedWeekly;
-    if (readError === "Quota reading is stale" && (cachedFiveHour || cachedWeekly))
+    if (readError && !options.listError && ((cachedFiveHour?.updatedAtMs ?? 0) > (rateLimitUpdatedMs ?? 0) || (cachedWeekly?.updatedAtMs ?? 0) > (rateLimitUpdatedMs ?? 0) || readError === "Quota reading is stale" && (cachedFiveHour || cachedWeekly)))
       readError = void 0;
     const matchingRateLimit = isReadingMatch && rateLimitIsFresh && !rateLimitError ? rateLimit : null;
     const modelPools = options.buildModelPools?.({
@@ -1774,13 +1837,14 @@ function verifyProfileDir(dir, allowedBaseDir) {
   if (!path4.isAbsolute(dir)) return null;
   if (isVaultPath(dir)) return null;
   const resolved = path4.resolve(dir);
-  if (allowedBaseDir) {
-    const resolvedBase = path4.resolve(allowedBaseDir);
-    const relative = path4.relative(resolvedBase, resolved);
-    if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) return null;
-  }
   try {
-    return existsSync(resolved) && statSync(resolved).isDirectory() ? resolved : null;
+    const real = realpathSync(resolved);
+    if (isVaultPath(real) || !statSync(real).isDirectory()) return null;
+    if (allowedBaseDir) {
+      const relative = path4.relative(realpathSync(allowedBaseDir), real);
+      if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) return null;
+    }
+    return real;
   } catch {
     return null;
   }
@@ -1808,6 +1872,38 @@ function resolveAccountProfileDir(provider, accountId, explicitProfileDir, dataR
   }
   return null;
 }
+function parseRateLimit(limitValue) {
+  const buckets = [];
+  if (Array.isArray(limitValue.buckets)) {
+    for (const item of limitValue.buckets) {
+      if (!isRecord(item) || typeof item.id !== "string") continue;
+      buckets.push({
+        id: item.id,
+        group: typeof item.group === "string" ? item.group : void 0,
+        usedPercent: typeof item.usedPercent === "number" ? item.usedPercent : null,
+        resetsAt: typeof item.resetsAt === "number" ? item.resetsAt : null,
+        windowMinutes: typeof item.windowMinutes === "number" ? item.windowMinutes : null
+      });
+    }
+  }
+  const usageMeta = isRecord(limitValue.usageMetadata) ? limitValue.usageMetadata : null;
+  const readingAcc = usageMeta && isRecord(usageMeta.readingAccount) ? usageMeta.readingAccount : null;
+  const activeIdentity = usageMeta && isRecord(usageMeta.account) ? usageMeta.account : null;
+  const accountId = readingAcc?.accountId ?? activeIdentity?.id;
+  return {
+    session: isRecord(limitValue.session) ? limitValue.session : null,
+    weekly: isRecord(limitValue.weekly) ? limitValue.weekly : null,
+    updatedAt: typeof limitValue.updatedAt === "number" || typeof limitValue.updatedAt === "string" ? limitValue.updatedAt : null,
+    error: typeof limitValue.error === "string" ? limitValue.error : null,
+    status: typeof limitValue.status === "string" ? limitValue.status : null,
+    usageMetadata: typeof accountId === "string" ? {
+      readingAccount: {
+        accountId
+      }
+    } : null,
+    buckets: buckets.length > 0 ? buckets : null
+  };
+}
 function parseAccountListJson(raw) {
   try {
     const parsed = JSON.parse(raw);
@@ -1817,35 +1913,29 @@ function parseAccountListJson(raw) {
     const rateLimits = {};
     const rawRateLimits = isRecord(result.rateLimits) ? result.rateLimits : {};
     for (const [provider, limitValue] of Object.entries(rawRateLimits)) {
-      if (!isRecord(limitValue)) continue;
-      const buckets = [];
-      if (Array.isArray(limitValue.buckets)) {
-        for (const item of limitValue.buckets) {
-          if (!isRecord(item) || typeof item.id !== "string") continue;
-          buckets.push({
-            id: item.id,
-            group: typeof item.group === "string" ? item.group : void 0,
-            usedPercent: typeof item.usedPercent === "number" ? item.usedPercent : null,
-            resetsAt: typeof item.resetsAt === "number" ? item.resetsAt : null,
-            windowMinutes: typeof item.windowMinutes === "number" ? item.windowMinutes : null
-          });
-        }
+      if (isRecord(limitValue)) rateLimits[provider] = parseRateLimit(limitValue);
+    }
+    const accountRateLimits = {};
+    for (const [provider, field] of Object.entries({
+      codex: "inactiveCodexAccounts",
+      claude: "inactiveClaudeAccounts",
+      antigravity: "antigravityAccounts"
+    })) {
+      const rows = rawRateLimits[field];
+      if (!Array.isArray(rows)) continue;
+      const byAccount = /* @__PURE__ */ Object.create(null);
+      for (const row of rows) {
+        if (!isRecord(row) || typeof row.accountId !== "string" || !isSafeAccountId(row.accountId) || !isRecord(row.rateLimits))
+          continue;
+        const reading = parseRateLimit(row.rateLimits);
+        const identity = reading.usageMetadata?.readingAccount?.accountId;
+        if (identity && identity !== row.accountId) continue;
+        byAccount[row.accountId] = {
+          ...reading,
+          usageMetadata: { readingAccount: { accountId: row.accountId } }
+        };
       }
-      const usageMeta = isRecord(limitValue.usageMetadata) ? limitValue.usageMetadata : null;
-      const readingAcc = usageMeta && isRecord(usageMeta.readingAccount) ? usageMeta.readingAccount : null;
-      rateLimits[provider] = {
-        session: isRecord(limitValue.session) ? limitValue.session : null,
-        weekly: isRecord(limitValue.weekly) ? limitValue.weekly : null,
-        updatedAt: typeof limitValue.updatedAt === "number" || typeof limitValue.updatedAt === "string" ? limitValue.updatedAt : null,
-        error: typeof limitValue.error === "string" ? limitValue.error : null,
-        status: typeof limitValue.status === "string" ? limitValue.status : null,
-        usageMetadata: readingAcc ? {
-          readingAccount: {
-            accountId: typeof readingAcc.accountId === "string" ? readingAcc.accountId : null
-          }
-        } : null,
-        buckets: buckets.length > 0 ? buckets : null
-      };
+      accountRateLimits[provider] = byAccount;
     }
     for (const [key, value] of Object.entries(result)) {
       if (key === "rateLimits" || !isRecord(value) || !Array.isArray(value.accounts)) continue;
@@ -1867,7 +1957,7 @@ function parseAccountListJson(raw) {
         selectedAccountId: typeof value.selectedAccountId === "string" ? value.selectedAccountId : null
       };
     }
-    return { providers, rateLimits };
+    return { providers, rateLimits, accountRateLimits };
   } catch {
     return null;
   }
@@ -1947,7 +2037,7 @@ async function resolveExecutable(command) {
   }
   const pathEnv = process.env.PATH ?? "";
   const dirs = pathEnv.split(path4.delimiter).filter(Boolean);
-  const extensions = process.platform === "win32" ? [".exe", ".com"] : [""];
+  const extensions = process.platform === "win32" && !/\.(exe|com)$/i.test(command) ? [".exe", ".com"] : [""];
   for (const dir of dirs) {
     for (const ext of extensions) {
       const candidate = path4.join(dir, `${command}${ext}`);
@@ -1960,16 +2050,53 @@ async function resolveExecutable(command) {
   }
   return null;
 }
+async function resolveOrcaExecutable() {
+  const configured = process.env.ORCA_CLI_COMMAND;
+  if (configured) {
+    const executable = await resolveExecutable(configured);
+    if (executable) return executable;
+  }
+  if (process.platform === "linux") {
+    for (const candidate of [
+      "orca-ide",
+      path4.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca"),
+      path4.join(os2.homedir(), ".local", "bin", "orca-ide")
+    ]) {
+      const executable = await resolveExecutable(candidate);
+      if (executable) return executable;
+    }
+    return null;
+  }
+  return await resolveExecutable("orca-ide") ?? await resolveExecutable("orca");
+}
+async function resolveCliInvocation(command) {
+  const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
+  if (executable) return { executable, prefix: [] };
+  if (process.platform !== "win32") return null;
+  const packageEntry = command === "codex" ? ["@openai", "codex", "bin", "codex.js"] : command === "claude" ? ["@anthropic-ai", "claude-code", "cli.js"] : null;
+  if (!packageEntry) return null;
+  const node = await resolveExecutable("node");
+  if (!node) return null;
+  for (const directory of (process.env.PATH ?? "").split(path4.delimiter).filter(Boolean)) {
+    const entry = path4.join(directory, "node_modules", ...packageEntry);
+    try {
+      if (statSync(entry).isFile()) return { executable: node, prefix: [entry] };
+    } catch {
+    }
+  }
+  return null;
+}
 async function isCommandInstalled(command) {
-  return await resolveExecutable(command) !== null;
+  return await resolveCliInvocation(command) !== null;
 }
 async function runCli(command, args, options = {}) {
-  const executable = process.platform === "win32" && command === "orca" ? await resolveExecutable(command) : command;
-  if (!executable) return { ok: false, stdout: "", error: "Orca CLI missing from PATH" };
+  const invocation = await resolveCliInvocation(command);
+  if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
+  const { executable, prefix } = invocation;
   return new Promise((resolve) => {
     const child = execFile2(
       executable,
-      args,
+      [...prefix, ...args],
       {
         ...options,
         timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
@@ -1986,6 +2113,7 @@ async function runCli(command, args, options = {}) {
         } : { ok: true, stdout }
       )
     );
+    child.stdin?.on("error", () => void 0);
     child.stdin?.end();
   });
 }
@@ -2073,9 +2201,13 @@ async function selectOrcaAccount(agentId, accountId, timeoutMs = DEFAULT_CLI_TIM
 function createAdapter(id, displayName, command, args, profileEnv, buildModelPools) {
   let catalog = [];
   let loading;
+  let catalogReadAt = 0;
   function listAvailableModels() {
+    if (Date.now() - catalogReadAt < (catalog.length ? 5 : 1) * 6e4)
+      return Promise.resolve(catalog.map((model) => model.id));
     loading ??= fetchOrcaModelCatalog(id).then((models) => {
       if (models.length) catalog = models;
+      catalogReadAt = Date.now();
       return catalog.map((model) => model.id);
     }).finally(() => {
       loading = void 0;
@@ -2129,15 +2261,28 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
         const dir = verifyProfileDir(account.profileDir);
         if (!dir)
           return { ...base, status: "skipped", reason: "no_verified_profile", durationMs: 0 };
-        env[profileEnv] = dir;
-        for (const name of [
+        const authKeys = /* @__PURE__ */ new Set([
           "OPENAI_API_KEY",
           "CODEX_API_KEY",
+          "OPENAI_BASE_URL",
+          "OPENAI_API_BASE",
+          "OPENAI_ORG_ID",
+          "OPENAI_ORGANIZATION",
+          "OPENAI_PROJECT_ID",
+          "OPENAI_PROJECT",
+          "CODEX_AUTH_TOKEN",
+          "CHATGPT_ACCESS_TOKEN",
+          "AZURE_OPENAI_API_KEY",
           "ANTHROPIC_API_KEY",
           "ANTHROPIC_AUTH_TOKEN",
-          "CLAUDE_CODE_OAUTH_TOKEN"
-        ])
-          delete env[name];
+          "CLAUDE_CODE_OAUTH_TOKEN",
+          "ANTHROPIC_BASE_URL"
+        ]);
+        for (const name of Object.keys(env)) {
+          const normalized = process.platform === "win32" ? name.toUpperCase() : name;
+          if (authKeys.has(normalized) || normalized === profileEnv) delete env[name];
+        }
+        env[profileEnv] = dir;
       } else {
         const { data } = await fetchOrcaAccountList({ forceRefresh: true });
         if (!account.isActiveInOrca || data?.providers[id]?.activeAccountId !== account.accountId)
@@ -2372,9 +2517,6 @@ var DynamicScheduler = class {
 };
 
 // src/core/switcher.ts
-import { execFile as execFile3 } from "node:child_process";
-import { promisify as promisify2 } from "node:util";
-var execFileAsync2 = promisify2(execFile3);
 function usedPercent(used, remaining) {
   if (typeof used === "number" && Number.isFinite(used)) return used;
   if (typeof remaining === "number" && Number.isFinite(remaining)) {
@@ -2425,12 +2567,9 @@ async function switchAccount(adapter, accountId) {
   }
 }
 var defaultExecCli = async (file, args, timeoutMs) => {
-  const { stdout } = await execFileAsync2(file, args, {
-    timeout: timeoutMs,
-    windowsHide: true,
-    maxBuffer: 1024 * 1024
-  });
-  return stdout;
+  const result = await runCli(file, args, { timeoutMs });
+  if (!result.ok) throw new Error(result.error);
+  return result.stdout;
 };
 function parseAgentListActive(raw, provider) {
   try {
@@ -2813,7 +2952,7 @@ var claude = createAdapter(
 
 // src/providers/codex-quota.ts
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { realpathSync as realpathSync2 } from "node:fs";
 import os3 from "node:os";
 import path5 from "node:path";
 var DEFAULT_CODEX_QUOTA_TIMEOUT_MS = 1e4;
@@ -2853,7 +2992,7 @@ function isSamePath(a, b, platform = process.platform) {
 }
 function tryRealpath(targetPath) {
   try {
-    return realpathSync(targetPath);
+    return realpathSync2(targetPath);
   } catch {
     return null;
   }
@@ -2983,6 +3122,8 @@ async function readCodexQuota(account, options = {}) {
   const observedAtSeconds = Math.floor((options.nowMs ?? Date.now()) / 1e3);
   const env = buildCodexProbeEnv(profileDir, options.env ?? process.env);
   const command = options.command ?? "codex";
+  const invocation = options.spawnProcess ? { executable: command, prefix: [] } : await resolveCliInvocation(command);
+  if (!invocation) return null;
   const spawnFn = options.spawnProcess ?? spawn;
   try {
     return await withTempCwd(async (cwd) => {
@@ -3034,12 +3175,16 @@ async function readCodexQuota(account, options = {}) {
         };
         const timer = setTimeout(() => finish(null), timeoutMs);
         try {
-          child = spawnFn(command, ["app-server", "--listen", "stdio://"], {
-            cwd,
-            env,
-            stdio: ["pipe", "pipe", "pipe"],
-            windowsHide: true
-          });
+          child = spawnFn(
+            invocation.executable,
+            [...invocation.prefix, "app-server", "--listen", "stdio://"],
+            {
+              cwd,
+              env,
+              stdio: ["pipe", "pipe", "pipe"],
+              windowsHide: true
+            }
+          );
         } catch {
           finish(null);
           return;
@@ -3162,7 +3307,6 @@ var codex = createAdapter(
 );
 
 // src/main.ts
-var execFileAsync3 = promisify3(execFile4);
 var ADAPTERS = [antigravity, claude, codex];
 var adapterMap = new Map(ADAPTERS.map((a) => [a.id, a]));
 var activeCleanup = null;
@@ -3228,7 +3372,7 @@ function formatStatusBar(accounts, settings, now) {
     tooltip: "All readable accounts are active and optimal"
   };
 }
-async function activate(orca) {
+async function activate(orca, detectActive = detectProviderActive) {
   const stateDir = getStateDir();
   const serialize = createSerializer();
   const disposables = [];
@@ -3289,6 +3433,38 @@ async function activate(orca) {
     } catch {
     }
   }
+  const pendingActions = /* @__PURE__ */ new Map();
+  let operationSequence = 0;
+  async function panelOperation(key, operation, deduplicate = true) {
+    const token = deduplicate ? key : `${key}:${++operationSequence}`;
+    if (pendingActions.has(token)) return panelState();
+    let deferred = false;
+    let timer;
+    const running = Promise.resolve().then(operation).catch(async (error) => {
+      if (!deferred) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      logEvent(message, "error");
+      await notify("Orca Boop", message, "error");
+      return panelState();
+    }).finally(() => {
+      pendingActions.delete(token);
+      if (!disposed) emit();
+    });
+    pendingActions.set(token, key);
+    try {
+      return await Promise.race([
+        running.then(() => panelState()),
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            deferred = true;
+            resolve(panelState());
+          }, 18e3);
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   function panelState() {
     const quotaDeadline = quotaBatch ? void 0 : dueQuotaAccounts()[0]?.at;
     const state = {
@@ -3298,6 +3474,7 @@ async function activate(orca) {
       accountLoadError,
       ...quotaDeadline === void 0 ? {} : { nextQuotaRefreshAt: quotaDeadline },
       ...quotaBatch ? { quotaRefreshing: true } : {},
+      ...pendingActions.size ? { pendingAction: pendingActions.values().next().value } : {},
       settings,
       uiViewState: persisted.uiViewState,
       activity: persisted.activity,
@@ -3466,7 +3643,7 @@ async function activate(orca) {
         (keys) => startQuotaRefresh(void 0, keys)
       );
       if (!selection.best || selection.active?.accountId === selection.best.accountId) continue;
-      const providerActive = await detectProviderActive(provider);
+      const providerActive = await detectActive(provider);
       const decision = evaluateAutoSwitch(
         { provider, accounts, settings, now, providerActive },
         selection
@@ -3498,7 +3675,8 @@ async function activate(orca) {
       stateDir,
       force,
       log: logEvent,
-      automatic
+      automatic,
+      providerActive: adapter.supportsIsolatedProfile() && target.profileDir ? await detectActive(target.provider) : void 0
     });
   }
   function transaction(fn) {
@@ -3577,7 +3755,7 @@ async function activate(orca) {
         throw new Error(message);
       }
       const msg = `Switched ${target.provider} to ${target.label}`;
-      if (target.provider === "antigravity") startQuotaRefresh(key);
+      startQuotaRefresh(key);
       logEvent(msg, "info");
       await notify("Bloopie \xB7 Switched", msg, "info");
       await persist();
@@ -3679,45 +3857,56 @@ async function activate(orca) {
     orca.panels.handle("boop.action", async (action) => {
       switch (action.type) {
         case "state":
-          return accountLoadAttempted ? panelState() : refreshPanel();
+          return accountLoadAttempted ? panelState() : panelOperation("refresh", refreshPanel);
         case "refresh":
-          return refreshFromPanel();
+          return panelOperation("refresh", refreshFromPanel);
         case "boopAll":
-          return refreshAll(false, true, true);
+          return panelOperation("boopAll", () => refreshAll(false, true, true));
         case "boop":
-          return boopOne(action.key, action.force === true);
+          return panelOperation(
+            `boop:${action.key}`,
+            () => boopOne(action.key, action.force === true)
+          );
         case "switch":
-          return switchOne(action.key);
+          return panelOperation(`switch:${action.key}`, () => switchOne(action.key));
         case "meta": {
-          return transaction(async () => {
-            if (!accounts.some((a) => accountKey(a) === action.key))
-              throw new Error("Unknown account");
-            const prev = persisted.meta[action.key] ?? {
-              isShared: false,
-              excludedFromAutoBoop: false
-            };
-            persisted.meta[action.key] = {
-              isShared: typeof action.patch.isShared === "boolean" ? action.patch.isShared : prev.isShared,
-              excludedFromAutoBoop: typeof action.patch.excludedFromAutoBoop === "boolean" ? action.patch.excludedFromAutoBoop : prev.excludedFromAutoBoop,
-              ...typeof action.patch.customNote === "string" ? { customNote: action.patch.customNote } : prev.customNote !== void 0 ? { customNote: prev.customNote } : {}
-            };
-            accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
-            updateSchedule();
-            await persist();
-            return emit();
-          });
+          return panelOperation(
+            `meta:${action.key}`,
+            () => transaction(async () => {
+              if (!accounts.some((a) => accountKey(a) === action.key))
+                throw new Error("Unknown account");
+              const prev = persisted.meta[action.key] ?? {
+                isShared: false,
+                excludedFromAutoBoop: false
+              };
+              persisted.meta[action.key] = {
+                isShared: typeof action.patch.isShared === "boolean" ? action.patch.isShared : prev.isShared,
+                excludedFromAutoBoop: typeof action.patch.excludedFromAutoBoop === "boolean" ? action.patch.excludedFromAutoBoop : prev.excludedFromAutoBoop,
+                ...typeof action.patch.customNote === "string" ? { customNote: action.patch.customNote } : prev.customNote !== void 0 ? { customNote: prev.customNote } : {}
+              };
+              accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
+              updateSchedule();
+              await persist();
+              return emit();
+            }),
+            false
+          );
         }
         case "settings":
-          return applySettingsPatch(action.patch);
+          return panelOperation("settings", () => applySettingsPatch(action.patch), false);
         case "view": {
-          return transaction(async () => {
-            persisted.uiViewState = sanitizeViewState(action.view);
-            await persist();
-            return emit();
-          });
+          return panelOperation(
+            "view",
+            () => transaction(async () => {
+              persisted.uiViewState = sanitizeViewState(action.view);
+              await persist();
+              return emit();
+            }),
+            false
+          );
         }
         case "schedule":
-          return schedule(action.enabled, action.wake);
+          return panelOperation("schedule", () => schedule(action.enabled, action.wake), false);
         default:
           throw new Error("Unknown action");
       }
@@ -3747,10 +3936,12 @@ async function activate(orca) {
       return "Bloopie: OS scheduler synced";
     }),
     orca.commands.register("boop.open", async () => {
-      await execFileAsync3("orca", ["plugin", "open", "local.boop", "--panel", "boop", "--json"], {
-        windowsHide: true,
-        timeout: 1e4
-      });
+      const result = await runCli(
+        "orca",
+        ["plugin", "open", "alifadwitiyap.boop", "--panel", "boop", "--json"],
+        { timeoutMs: 1e4 }
+      );
+      if (!result.ok) throw new Error(result.error);
       return "Bloopie: panel opened";
     })
   );

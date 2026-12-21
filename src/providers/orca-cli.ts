@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { constants, existsSync, statSync } from "node:fs";
+import { constants, realpathSync, statSync } from "node:fs";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -57,13 +57,14 @@ export function verifyProfileDir(dir: string | undefined, allowedBaseDir?: strin
   if (!path.isAbsolute(dir)) return null;
   if (isVaultPath(dir)) return null;
   const resolved = path.resolve(dir);
-  if (allowedBaseDir) {
-    const resolvedBase = path.resolve(allowedBaseDir);
-    const relative = path.relative(resolvedBase, resolved);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
-  }
   try {
-    return existsSync(resolved) && statSync(resolved).isDirectory() ? resolved : null;
+    const real = realpathSync(resolved);
+    if (isVaultPath(real) || !statSync(real).isDirectory()) return null;
+    if (allowedBaseDir) {
+      const relative = path.relative(realpathSync(allowedBaseDir), real);
+      if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    }
+    return real;
   } catch {
     return null;
   }
@@ -102,6 +103,47 @@ export function resolveAccountProfileDir(
   return null;
 }
 
+function parseRateLimit(limitValue: Record<string, unknown>): RawProviderRateLimit {
+  const buckets: RawRateBucket[] = [];
+  if (Array.isArray(limitValue.buckets)) {
+    for (const item of limitValue.buckets) {
+      if (!isRecord(item) || typeof item.id !== "string") continue;
+      buckets.push({
+        id: item.id,
+        group: typeof item.group === "string" ? item.group : undefined,
+        usedPercent: typeof item.usedPercent === "number" ? item.usedPercent : null,
+        resetsAt: typeof item.resetsAt === "number" ? item.resetsAt : null,
+        windowMinutes: typeof item.windowMinutes === "number" ? item.windowMinutes : null,
+      });
+    }
+  }
+  const usageMeta = isRecord(limitValue.usageMetadata) ? limitValue.usageMetadata : null;
+  const readingAcc =
+    usageMeta && isRecord(usageMeta.readingAccount) ? usageMeta.readingAccount : null;
+  const activeIdentity = usageMeta && isRecord(usageMeta.account) ? usageMeta.account : null;
+  const accountId = readingAcc?.accountId ?? activeIdentity?.id;
+
+  return {
+    session: isRecord(limitValue.session) ? (limitValue.session as RawRateWindow) : null,
+    weekly: isRecord(limitValue.weekly) ? (limitValue.weekly as RawRateWindow) : null,
+    updatedAt:
+      typeof limitValue.updatedAt === "number" || typeof limitValue.updatedAt === "string"
+        ? limitValue.updatedAt
+        : null,
+    error: typeof limitValue.error === "string" ? limitValue.error : null,
+    status: typeof limitValue.status === "string" ? limitValue.status : null,
+    usageMetadata:
+      typeof accountId === "string"
+        ? {
+            readingAccount: {
+              accountId,
+            },
+          }
+        : null,
+    buckets: buckets.length > 0 ? buckets : null,
+  };
+}
+
 export function parseAccountListJson(raw: string): RawAccountListResult | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -112,42 +154,35 @@ export function parseAccountListJson(raw: string): RawAccountListResult | null {
 
     const rawRateLimits = isRecord(result.rateLimits) ? result.rateLimits : {};
     for (const [provider, limitValue] of Object.entries(rawRateLimits)) {
-      if (!isRecord(limitValue)) continue;
-      const buckets: RawRateBucket[] = [];
-      if (Array.isArray(limitValue.buckets)) {
-        for (const item of limitValue.buckets) {
-          if (!isRecord(item) || typeof item.id !== "string") continue;
-          buckets.push({
-            id: item.id,
-            group: typeof item.group === "string" ? item.group : undefined,
-            usedPercent: typeof item.usedPercent === "number" ? item.usedPercent : null,
-            resetsAt: typeof item.resetsAt === "number" ? item.resetsAt : null,
-            windowMinutes: typeof item.windowMinutes === "number" ? item.windowMinutes : null,
-          });
-        }
+      if (isRecord(limitValue)) rateLimits[provider] = parseRateLimit(limitValue);
+    }
+    const accountRateLimits: NonNullable<RawAccountListResult["accountRateLimits"]> = {};
+    for (const [provider, field] of Object.entries({
+      codex: "inactiveCodexAccounts",
+      claude: "inactiveClaudeAccounts",
+      antigravity: "antigravityAccounts",
+    })) {
+      const rows = rawRateLimits[field];
+      if (!Array.isArray(rows)) continue;
+      const byAccount: Record<string, RawProviderRateLimit> = Object.create(null);
+      for (const row of rows) {
+        if (
+          !isRecord(row) ||
+          typeof row.accountId !== "string" ||
+          !isSafeAccountId(row.accountId) ||
+          !isRecord(row.rateLimits)
+        )
+          continue;
+        const reading = parseRateLimit(row.rateLimits);
+        const identity = reading.usageMetadata?.readingAccount?.accountId;
+        if (identity && identity !== row.accountId) continue;
+        // Orca explicitly scopes these cached rows to a managed account. Never assign an explicitly mismatched identity.
+        byAccount[row.accountId] = {
+          ...reading,
+          usageMetadata: { readingAccount: { accountId: row.accountId } },
+        };
       }
-      const usageMeta = isRecord(limitValue.usageMetadata) ? limitValue.usageMetadata : null;
-      const readingAcc =
-        usageMeta && isRecord(usageMeta.readingAccount) ? usageMeta.readingAccount : null;
-
-      rateLimits[provider] = {
-        session: isRecord(limitValue.session) ? (limitValue.session as RawRateWindow) : null,
-        weekly: isRecord(limitValue.weekly) ? (limitValue.weekly as RawRateWindow) : null,
-        updatedAt:
-          typeof limitValue.updatedAt === "number" || typeof limitValue.updatedAt === "string"
-            ? limitValue.updatedAt
-            : null,
-        error: typeof limitValue.error === "string" ? limitValue.error : null,
-        status: typeof limitValue.status === "string" ? limitValue.status : null,
-        usageMetadata: readingAcc
-          ? {
-              readingAccount: {
-                accountId: typeof readingAcc.accountId === "string" ? readingAcc.accountId : null,
-              },
-            }
-          : null,
-        buckets: buckets.length > 0 ? buckets : null,
-      };
+      accountRateLimits[provider] = byAccount;
     }
 
     for (const [key, value] of Object.entries(result)) {
@@ -174,7 +209,7 @@ export function parseAccountListJson(raw: string): RawAccountListResult | null {
       };
     }
 
-    return { providers, rateLimits };
+    return { providers, rateLimits, accountRateLimits };
   } catch {
     return null;
   }
@@ -254,7 +289,7 @@ export function sanitizeExtraArgs(extraArgs: string[] | undefined): string[] {
   return extraArgs.filter((arg) => typeof arg === "string" && !arg.includes("\0"));
 }
 
-async function resolveExecutable(command: string): Promise<string | null> {
+export async function resolveExecutable(command: string): Promise<string | null> {
   if (command.includes(path.sep) || command.includes("/")) {
     try {
       await access(command, constants.X_OK);
@@ -265,7 +300,8 @@ async function resolveExecutable(command: string): Promise<string | null> {
   }
   const pathEnv = process.env.PATH ?? "";
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
-  const extensions = process.platform === "win32" ? [".exe", ".com"] : [""];
+  const extensions =
+    process.platform === "win32" && !/\.(exe|com)$/i.test(command) ? [".exe", ".com"] : [""];
   for (const dir of dirs) {
     for (const ext of extensions) {
       const candidate = path.join(dir, `${command}${ext}`);
@@ -280,19 +316,68 @@ async function resolveExecutable(command: string): Promise<string | null> {
   return null;
 }
 
+async function resolveOrcaExecutable(): Promise<string | null> {
+  const configured = process.env.ORCA_CLI_COMMAND;
+  if (configured) {
+    const executable = await resolveExecutable(configured);
+    if (executable) return executable;
+  }
+  if (process.platform === "linux") {
+    // The desktop worker does not inherit the terminal shim. /usr/bin/orca is GNOME's screen reader.
+    for (const candidate of [
+      "orca-ide",
+      path.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca"),
+      path.join(os.homedir(), ".local", "bin", "orca-ide"),
+    ]) {
+      const executable = await resolveExecutable(candidate);
+      if (executable) return executable;
+    }
+    return null;
+  }
+  return (await resolveExecutable("orca-ide")) ?? (await resolveExecutable("orca"));
+}
+
+export async function resolveCliInvocation(
+  command: string,
+): Promise<{ executable: string; prefix: string[] } | null> {
+  const executable =
+    command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
+  if (executable) return { executable, prefix: [] };
+  if (process.platform !== "win32") return null;
+  // npm's Windows launchers are .cmd files. Execute the known JS entry point with Node,
+  // preserving raw arguments and avoiding cmd.exe expansion of prompts or account paths.
+  const packageEntry =
+    command === "codex"
+      ? ["@openai", "codex", "bin", "codex.js"]
+      : command === "claude"
+        ? ["@anthropic-ai", "claude-code", "cli.js"]
+        : null;
+  if (!packageEntry) return null;
+  const node = await resolveExecutable("node");
+  if (!node) return null;
+  for (const directory of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const entry = path.join(directory, "node_modules", ...packageEntry);
+    try {
+      if (statSync(entry).isFile()) return { executable: node, prefix: [entry] };
+    } catch {
+      /* try the next npm bin directory */
+    }
+  }
+  return null;
+}
+
 export async function isCommandInstalled(command: string): Promise<boolean> {
-  return (await resolveExecutable(command)) !== null;
+  return (await resolveCliInvocation(command)) !== null;
 }
 
 export async function runCli(command: string, args: string[], options: RunCliOptions = {}) {
-  // Windows can resolve bare "orca" to the desktop Orca.exe beside the worker.
-  const executable =
-    process.platform === "win32" && command === "orca" ? await resolveExecutable(command) : command;
-  if (!executable) return { ok: false, stdout: "", error: "Orca CLI missing from PATH" };
+  const invocation = await resolveCliInvocation(command);
+  if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
+  const { executable, prefix } = invocation;
   return new Promise<{ ok: boolean; stdout: string; error?: string }>((resolve) => {
     const child = execFile(
       executable,
-      args,
+      [...prefix, ...args],
       {
         ...options,
         timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
@@ -314,6 +399,7 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
             : { ok: true, stdout },
         ),
     );
+    child.stdin?.on("error", () => undefined);
     child.stdin?.end();
   });
 }
@@ -431,10 +517,14 @@ export function createAdapter(
 ): ProviderAdapter {
   let catalog: CatalogModel[] = [];
   let loading: Promise<string[]> | undefined;
+  let catalogReadAt = 0;
   function listAvailableModels() {
+    if (Date.now() - catalogReadAt < (catalog.length ? 5 : 1) * 60_000)
+      return Promise.resolve(catalog.map((model) => model.id));
     loading ??= fetchOrcaModelCatalog(id)
       .then((models) => {
         if (models.length) catalog = models;
+        catalogReadAt = Date.now();
         return catalog.map((model) => model.id);
       })
       .finally(() => {
@@ -492,15 +582,28 @@ export function createAdapter(
         const dir = verifyProfileDir(account.profileDir);
         if (!dir)
           return { ...base, status: "skipped", reason: "no_verified_profile", durationMs: 0 };
-        env[profileEnv] = dir;
-        for (const name of [
+        const authKeys = new Set([
           "OPENAI_API_KEY",
           "CODEX_API_KEY",
+          "OPENAI_BASE_URL",
+          "OPENAI_API_BASE",
+          "OPENAI_ORG_ID",
+          "OPENAI_ORGANIZATION",
+          "OPENAI_PROJECT_ID",
+          "OPENAI_PROJECT",
+          "CODEX_AUTH_TOKEN",
+          "CHATGPT_ACCESS_TOKEN",
+          "AZURE_OPENAI_API_KEY",
           "ANTHROPIC_API_KEY",
           "ANTHROPIC_AUTH_TOKEN",
           "CLAUDE_CODE_OAUTH_TOKEN",
-        ])
-          delete env[name];
+          "ANTHROPIC_BASE_URL",
+        ]);
+        for (const name of Object.keys(env)) {
+          const normalized = process.platform === "win32" ? name.toUpperCase() : name;
+          if (authKeys.has(normalized) || normalized === profileEnv) delete env[name];
+        }
+        env[profileEnv] = dir;
       } else {
         const { data } = await fetchOrcaAccountList({ forceRefresh: true });
         if (!account.isActiveInOrca || data?.providers[id]?.activeAccountId !== account.accountId)

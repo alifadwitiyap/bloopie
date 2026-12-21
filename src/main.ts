@@ -1,7 +1,5 @@
-import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import type { Disposable, JsonValue, OrcaWorkerApi } from "orca/worker";
 import { boopQuota, explore } from "./core/explore";
 import { isWithinActiveHours } from "./core/guard";
@@ -26,12 +24,10 @@ import { detectProviderActive, evaluateAutoSwitch, switchAccount } from "./core/
 import { antigravity, readAntigravityQuota } from "./providers/antigravity";
 import { claude } from "./providers/claude";
 import { codex, readCodexQuota } from "./providers/codex";
-import { readUsageReadings, saveQuotaProbe } from "./providers/orca-accounts";
+import { readUsageReadings, runCli, saveQuotaProbe } from "./providers/orca-accounts";
 import type { AccountQuotaSnapshot, ProviderAdapter } from "./providers/types";
 import { type Account, type Action, accountKey, type PanelState } from "./shared/protocol";
 import { defaults, parseSettings, type Settings } from "./shared/settings";
-
-const execFileAsync = promisify(execFile);
 
 const ADAPTERS: readonly ProviderAdapter[] = [antigravity, claude, codex];
 const adapterMap = new Map<string, ProviderAdapter>(ADAPTERS.map((a) => [a.id, a]));
@@ -125,7 +121,10 @@ export function formatStatusBar(
   };
 }
 
-export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+export default async function activate(
+  orca: OrcaWorkerApi,
+  detectActive = detectProviderActive,
+): Promise<void> {
   const stateDir = getStateDir();
   const serialize = createSerializer();
   const disposables: Disposable[] = [];
@@ -203,6 +202,48 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  const pendingActions = new Map<string, string>();
+  let operationSequence = 0;
+  // The host limits panel requests to 30 seconds. Long commands continue once accepted,
+  // and publish their final state rather than inviting a duplicate action after timeout.
+  async function panelOperation(
+    key: string,
+    operation: () => Promise<PanelState>,
+    deduplicate = true,
+  ): Promise<PanelState> {
+    const token = deduplicate ? key : `${key}:${++operationSequence}`;
+    if (pendingActions.has(token)) return panelState();
+    let deferred = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const running = Promise.resolve()
+      .then(operation)
+      .catch(async (error: unknown) => {
+        if (!deferred) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        logEvent(message, "error");
+        await notify("Orca Boop", message, "error");
+        return panelState();
+      })
+      .finally(() => {
+        pendingActions.delete(token);
+        if (!disposed) emit();
+      });
+    pendingActions.set(token, key);
+    try {
+      return await Promise.race([
+        running.then(() => panelState()),
+        new Promise<PanelState>((resolve) => {
+          timer = setTimeout(() => {
+            deferred = true;
+            resolve(panelState());
+          }, 18_000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   function panelState(): PanelState {
     const quotaDeadline = quotaBatch ? undefined : dueQuotaAccounts()[0]?.at;
     const state: PanelState = {
@@ -212,6 +253,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       accountLoadError,
       ...(quotaDeadline === undefined ? {} : { nextQuotaRefreshAt: quotaDeadline }),
       ...(quotaBatch ? { quotaRefreshing: true } : {}),
+      ...(pendingActions.size ? { pendingAction: pendingActions.values().next().value } : {}),
       settings,
       uiViewState: persisted.uiViewState,
       activity: persisted.activity,
@@ -415,7 +457,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         startQuotaRefresh(undefined, keys),
       );
       if (!selection.best || selection.active?.accountId === selection.best.accountId) continue;
-      const providerActive = await detectProviderActive(provider);
+      const providerActive = await detectActive(provider);
       const decision = evaluateAutoSwitch(
         { provider, accounts, settings, now, providerActive },
         selection,
@@ -458,6 +500,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       force,
       log: logEvent,
       automatic,
+      providerActive:
+        adapter.supportsIsolatedProfile() && target.profileDir
+          ? await detectActive(target.provider)
+          : undefined,
     });
   }
 
@@ -549,7 +595,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         throw new Error(message);
       }
       const msg = `Switched ${target.provider} to ${target.label}`;
-      if (target.provider === "antigravity") startQuotaRefresh(key);
+      startQuotaRefresh(key);
       logEvent(msg, "info");
       await notify("Bloopie · Switched", msg, "info");
       await persist();
@@ -674,53 +720,67 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle("boop.action", async (action: Action): Promise<PanelState> => {
       switch (action.type) {
         case "state":
-          return accountLoadAttempted ? panelState() : refreshPanel();
+          return accountLoadAttempted ? panelState() : panelOperation("refresh", refreshPanel);
         case "refresh":
-          return refreshFromPanel();
+          return panelOperation("refresh", refreshFromPanel);
         case "boopAll":
-          return refreshAll(false, true, true);
+          return panelOperation("boopAll", () => refreshAll(false, true, true));
         case "boop":
-          return boopOne(action.key, action.force === true);
+          return panelOperation(`boop:${action.key}`, () =>
+            boopOne(action.key, action.force === true),
+          );
         case "switch":
-          return switchOne(action.key);
+          return panelOperation(`switch:${action.key}`, () => switchOne(action.key));
         case "meta": {
-          return transaction(async () => {
-            if (!accounts.some((a) => accountKey(a) === action.key))
-              throw new Error("Unknown account");
-            const prev = persisted.meta[action.key] ?? {
-              isShared: false,
-              excludedFromAutoBoop: false,
-            };
-            persisted.meta[action.key] = {
-              isShared:
-                typeof action.patch.isShared === "boolean" ? action.patch.isShared : prev.isShared,
-              excludedFromAutoBoop:
-                typeof action.patch.excludedFromAutoBoop === "boolean"
-                  ? action.patch.excludedFromAutoBoop
-                  : prev.excludedFromAutoBoop,
-              ...(typeof action.patch.customNote === "string"
-                ? { customNote: action.patch.customNote }
-                : prev.customNote !== undefined
-                  ? { customNote: prev.customNote }
-                  : {}),
-            };
-            accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
-            updateSchedule();
-            await persist();
-            return emit();
-          });
+          return panelOperation(
+            `meta:${action.key}`,
+            () =>
+              transaction(async () => {
+                if (!accounts.some((a) => accountKey(a) === action.key))
+                  throw new Error("Unknown account");
+                const prev = persisted.meta[action.key] ?? {
+                  isShared: false,
+                  excludedFromAutoBoop: false,
+                };
+                persisted.meta[action.key] = {
+                  isShared:
+                    typeof action.patch.isShared === "boolean"
+                      ? action.patch.isShared
+                      : prev.isShared,
+                  excludedFromAutoBoop:
+                    typeof action.patch.excludedFromAutoBoop === "boolean"
+                      ? action.patch.excludedFromAutoBoop
+                      : prev.excludedFromAutoBoop,
+                  ...(typeof action.patch.customNote === "string"
+                    ? { customNote: action.patch.customNote }
+                    : prev.customNote !== undefined
+                      ? { customNote: prev.customNote }
+                      : {}),
+                };
+                accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
+                updateSchedule();
+                await persist();
+                return emit();
+              }),
+            false,
+          );
         }
         case "settings":
-          return applySettingsPatch(action.patch);
+          return panelOperation("settings", () => applySettingsPatch(action.patch), false);
         case "view": {
-          return transaction(async () => {
-            persisted.uiViewState = sanitizeViewState(action.view);
-            await persist();
-            return emit();
-          });
+          return panelOperation(
+            "view",
+            () =>
+              transaction(async () => {
+                persisted.uiViewState = sanitizeViewState(action.view);
+                await persist();
+                return emit();
+              }),
+            false,
+          );
         }
         case "schedule":
-          return schedule(action.enabled, action.wake);
+          return panelOperation("schedule", () => schedule(action.enabled, action.wake), false);
         default:
           throw new Error("Unknown action");
       }
@@ -750,10 +810,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return "Bloopie: OS scheduler synced";
     }),
     orca.commands.register("boop.open", async () => {
-      await execFileAsync("orca", ["plugin", "open", "local.boop", "--panel", "boop", "--json"], {
-        windowsHide: true,
-        timeout: 10_000,
-      });
+      const result = await runCli(
+        "orca",
+        ["plugin", "open", "alifadwitiyap.boop", "--panel", "boop", "--json"],
+        { timeoutMs: 10_000 },
+      );
+      if (!result.ok) throw new Error(result.error);
       return "Bloopie: panel opened";
     }),
   );

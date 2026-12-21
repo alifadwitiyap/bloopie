@@ -1,5 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { runCli } from "../providers/orca-cli";
 import type { ProviderAdapter } from "../providers/types";
 import type { Account } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
@@ -9,8 +8,6 @@ import {
   type SelectionResult,
   selectBestAccount,
 } from "./selector";
-
-const execFileAsync = promisify(execFile);
 
 export type AutoSwitchReason =
   | "disabled"
@@ -111,12 +108,9 @@ export async function switchAccount(
 export type ExecCliFn = (file: string, args: string[], timeoutMs: number) => Promise<string>;
 
 const defaultExecCli: ExecCliFn = async (file, args, timeoutMs) => {
-  const { stdout } = await execFileAsync(file, args, {
-    timeout: timeoutMs,
-    windowsHide: true,
-    maxBuffer: 1024 * 1024,
-  });
-  return stdout;
+  const result = await runCli(file, args, { timeoutMs });
+  if (!result.ok) throw new Error(result.error);
+  return result.stdout;
 };
 
 /**

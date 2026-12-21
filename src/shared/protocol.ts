@@ -50,6 +50,7 @@ export type PanelState = {
   accountLoadError?: string;
   nextQuotaRefreshAt?: number;
   quotaRefreshing?: boolean;
+  pendingAction?: string;
   settings: Settings;
   uiViewState: ViewState;
   activity: Activity[];

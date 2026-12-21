@@ -55,6 +55,7 @@ export interface RawProviderRateLimit {
 export interface RawAccountListResult {
   providers: Record<string, RawProviderAccounts>;
   rateLimits: Record<string, RawProviderRateLimit>;
+  accountRateLimits?: Record<string, Record<string, RawProviderRateLimit>>;
 }
 
 export type UsageReadingTuple = [
@@ -130,6 +131,8 @@ export function getOrcaDataRoot(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
 ): string {
+  if (env.ORCA_USER_DATA_PATH && path.isAbsolute(env.ORCA_USER_DATA_PATH))
+    return env.ORCA_USER_DATA_PATH;
   if (platform === "win32") {
     return env.APPDATA
       ? path.join(env.APPDATA, "Orca")
@@ -139,14 +142,20 @@ export function getOrcaDataRoot(
     return path.join(homeDir, "Library", "Application Support", "Orca");
   }
   return env.XDG_CONFIG_HOME
-    ? path.join(env.XDG_CONFIG_HOME, "Orca")
-    : path.join(homeDir, ".config", "Orca");
+    ? path.join(env.XDG_CONFIG_HOME, "orca")
+    : path.join(homeDir, ".config", "orca");
 }
 
 export function isSafeAccountId(accountId: string): boolean {
   if (!accountId || accountId.length > 200) return false;
   if (accountId.startsWith("-")) return false;
-  if (accountId.includes("\0") || accountId.includes("/") || accountId.includes("\\")) return false;
+  if (
+    /[<>:"/\\|?*]/.test(accountId) ||
+    /[. ]$/.test(accountId) ||
+    [...accountId].some((character) => character.charCodeAt(0) < 32)
+  )
+    return false;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(accountId)) return false;
   if (accountId === "." || accountId === ".." || accountId.includes("..")) return false;
   return true;
 }
@@ -337,34 +346,46 @@ export async function readProviderSnapshots(
   persist = true,
 ): Promise<UsageReadingsFile> {
   const provider = list.providers[providerId];
-  const accountId = provider?.activeAccountId;
-  const limit = list.rateLimits[providerId];
-  const updated = parseUpdatedAtMs(limit?.updatedAt);
-  if (
-    !persist ||
-    !accountId ||
-    accountId.includes("|") ||
-    !provider.accounts.some((account) => account.id === accountId) ||
-    limit?.usageMetadata?.readingAccount?.accountId !== accountId ||
-    limit.error ||
-    (limit.status && limit.status !== "ok") ||
-    updated === null ||
-    updated > nowMs + 120000 ||
-    nowMs - updated > DEFAULT_READING_MAX_AGE_MS
-  )
-    return storedQuotaReadings(providerId, stateDir);
-
-  const windows = new Map(limit.buckets?.map((bucket) => [bucket.id, bucket]));
-  windows.set("session", { id: "session", ...limit.session });
-  windows.set("weekly", { id: "weekly", ...limit.weekly });
-  const points: Record<string, UsageReadingTuple> = {};
-  for (const [name, window] of windows) {
-    const used = normalizeUsedPercent(window.usedPercent);
-    const reset = window.resetsAt ?? null;
-    if (used === null || (reset !== null && epochToIso(reset, "ms") === null)) continue;
-    points[name] = [updated / 1000, used, reset === null ? null : reset / 1000];
+  if (!persist || !provider) return storedQuotaReadings(providerId, stateDir);
+  const direct = list.rateLimits[providerId];
+  let snapshots = await storedQuotaReadings(providerId, stateDir);
+  for (const account of provider.accounts) {
+    const accountId = account.id;
+    if (!isSafeAccountId(accountId) || accountId.includes("|")) continue;
+    const cached = list.accountRateLimits?.[providerId]?.[accountId];
+    const current =
+      provider.activeAccountId === accountId &&
+      direct?.usageMetadata?.readingAccount?.accountId === accountId
+        ? direct
+        : undefined;
+    const limit =
+      (parseUpdatedAtMs(cached?.updatedAt) ?? 0) > (parseUpdatedAtMs(current?.updatedAt) ?? 0)
+        ? cached
+        : (current ?? cached);
+    const updated = parseUpdatedAtMs(limit?.updatedAt);
+    if (
+      !limit ||
+      limit.usageMetadata?.readingAccount?.accountId !== accountId ||
+      limit.error ||
+      (limit.status && limit.status !== "ok") ||
+      updated === null ||
+      updated > nowMs + 120000 ||
+      nowMs - updated > DEFAULT_READING_MAX_AGE_MS
+    )
+      continue;
+    const windows = new Map(limit.buckets?.map((bucket) => [bucket.id, bucket]));
+    windows.set("session", { id: "session", ...limit.session });
+    windows.set("weekly", { id: "weekly", ...limit.weekly });
+    const points: Record<string, UsageReadingTuple> = {};
+    for (const [name, window] of windows) {
+      const used = normalizeUsedPercent(window.usedPercent);
+      const reset = window.resetsAt ?? null;
+      if (used === null || (reset !== null && epochToIso(reset, "ms") === null)) continue;
+      points[name] = [updated / 1000, used, reset === null ? null : reset / 1000];
+    }
+    snapshots = await storedQuotaReadings(providerId, stateDir, accountId, points);
   }
-  return storedQuotaReadings(providerId, stateDir, accountId, points);
+  return snapshots;
 }
 
 export function readAntigravitySnapshots(
