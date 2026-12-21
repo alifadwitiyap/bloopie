@@ -98,6 +98,20 @@ export function formatLastReadAge(iso: string | null | undefined, now: number): 
   return hours > 0 ? `${hours}h` : "<1h";
 }
 
+export function formatQuotaEstimate(
+  reading: NonNullable<Ranked["quotaEstimate"]>["fiveHour"],
+  now: number,
+): string {
+  if (!reading) return "No reading yet";
+  const reset = Date.parse(reading.resetsAt ?? "");
+  if (reset <= now) return "Reset passed · awaiting reading";
+  const age = formatLastReadAge(reading.updatedAt, now);
+  const percent = formatPercent(reading.remainingPercent);
+  const countdown = formatCountdown(reading.resetsAt, now);
+  if (countdown === "--" || !age || percent === "--") return "Quota unverified";
+  return `~${percent} left · last read ${age} ago · est. reset in ${countdown}`;
+}
+
 function findPastKnownReset(
   candidates: Array<string | null | undefined>,
   now: number,
@@ -260,6 +274,7 @@ export function AccountRow({
   const currentRemaining = getEffectiveRemaining(account);
   const hasHistoryOnly = Boolean(account.lastKnownQuota) && currentRemaining === null;
   const metricsUnavailable = expired || hasReadError || hasHistoryOnly;
+  const switchToRefresh = needsAntigravitySwitch(account);
 
   const effectiveRemaining = metricsUnavailable ? null : currentRemaining;
   const weeklyHistory = account.lastKnownQuota?.weekly;
@@ -274,11 +289,13 @@ export function AccountRow({
   const providerName = providerDisplayName(account.provider);
   const statusBadge = refreshing
     ? { label: "Refreshing… 🫧", tone: "muted" as const }
-    : hasHistoryOnly
-      ? { label: "Unavailable", tone: "warn" as const }
-      : expired && !hasReadError
-        ? { label: "Quota Expired", tone: "warn" as const }
-        : describeAccountStatus(account, rank);
+    : switchToRefresh && metricsUnavailable
+      ? { label: "Standby", tone: "muted" as const }
+      : hasHistoryOnly
+        ? { label: "Unavailable", tone: "warn" as const }
+        : expired && !hasReadError
+          ? { label: "Quota Expired", tone: "warn" as const }
+          : describeAccountStatus(account, rank);
 
   const isLow =
     !metricsUnavailable &&
@@ -313,7 +330,6 @@ export function AccountRow({
   const justSwitched = doneAction === switchId;
   const isSavingMeta = busyAction === metaId;
 
-  const switchToRefresh = needsAntigravitySwitch(account);
   const preferBoopPrimary =
     !switchToRefresh &&
     (account.status === "idle" ||
@@ -449,6 +465,23 @@ export function AccountRow({
 
       <div class="mt-2.5 space-y-2">
         {(() => {
+          if (switchToRefresh) {
+            return (
+              <dl class="space-y-1 text-[12px]">
+                {(["fiveHour", "weekly"] as const).map((window) => (
+                  <div key={window} class="flex flex-wrap items-baseline gap-x-2">
+                    <dt class="font-semibold text-ink">
+                      {window === "fiveHour" ? "5h" : "Weekly"}
+                    </dt>
+                    <dd class="tabular-nums text-ink-muted">
+                      {formatQuotaEstimate(account.quotaEstimate?.[window], now)}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            );
+          }
+
           const fiveMayShowFresh = !metricsUnavailable;
           const fivePercent = formatPercent(
             fiveMayShowFresh ? account.fiveHourRemainingPercent : null,

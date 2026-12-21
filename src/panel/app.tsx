@@ -141,6 +141,8 @@ export function nextClockDelayMs(accounts: Account[], now: number): number {
     const candidates = [
       parseMs(account.fiveHourResetsAt),
       parseMs(account.weeklyResetsAt),
+      parseMs(account.quotaEstimate?.fiveHour?.resetsAt),
+      parseMs(account.quotaEstimate?.weekly?.resetsAt),
       typeof account.cooldownUntil === "number" && Number.isFinite(account.cooldownUntil)
         ? account.cooldownUntil
         : null,

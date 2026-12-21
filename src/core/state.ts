@@ -1,4 +1,15 @@
-import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
@@ -14,6 +25,12 @@ import { parseSettings, type Settings } from "../shared/settings";
 import type { CycleRecord } from "./guard";
 
 export const MAX_ACTIVITY = 20;
+export const SCHEDULE_ENV_KEYS = [
+  "BLOOPIE_STATE_DIR",
+  "ORCA_CLI_COMMAND",
+  "ORCA_USER_DATA_PATH",
+  "PATH",
+] as const;
 
 export type PersistedState = {
   isolatedAccounts: string[];
@@ -41,15 +58,15 @@ export function getStateDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  if (env.BLOOPIE_STATE_DIR) return env.BLOOPIE_STATE_DIR;
-  if (env.ORCA_BOOP_STATE_DIR) return env.ORCA_BOOP_STATE_DIR;
+  const configured = env.BLOOPIE_STATE_DIR || env.ORCA_BOOP_STATE_DIR;
+  if (configured) return platform === "darwin" ? configured : path.resolve(configured);
   if (platform === "win32") {
-    return path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
+    return path.resolve(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
   }
   if (platform === "darwin") {
     return path.join(homedir(), "Library", "Application Support", "bloopie");
   }
-  return path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
+  return path.resolve(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -155,10 +172,19 @@ export function appendActivity(
 }
 
 export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  await atomicWriteText(filePath, JSON.stringify(data, null, 2));
+}
+
+export async function atomicWriteText(filePath: string, contents: string): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600, flag: "wx" });
-  await rename(tmp, filePath);
+  const tmp = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(tmp, contents, { mode: 0o600, flag: "wx" });
+  try {
+    await rename(tmp, filePath);
+  } catch (error) {
+    await unlink(tmp);
+    throw error;
+  }
 }
 
 export async function loadDiskState(
@@ -220,6 +246,27 @@ export async function saveDiskSettings(
   await atomicWriteJson(path.join(stateDir, "settings.json"), settings);
 }
 
+// The caller holds the state lock so simultaneous cron ticks share one cadence.
+export async function claimCronPoll(
+  stateDir: string,
+  now: number,
+  intervalMinutes: number,
+): Promise<boolean> {
+  const file = path.join(stateDir, "cron-last-poll.json");
+  const minute = Math.floor(now / 60_000);
+  try {
+    const previous: unknown = JSON.parse(await readFile(file, "utf8"));
+    if (typeof previous !== "number" || !Number.isSafeInteger(previous)) {
+      throw new Error("Invalid stored cron timestamp");
+    }
+    if (minute >= previous && minute - previous < intervalMinutes) return false;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+  await atomicWriteJson(file, minute);
+  return true;
+}
+
 export function createSerializer(): <T>(fn: () => Promise<T>) => Promise<T> {
   let chain: Promise<unknown> = Promise.resolve();
   return <T>(fn: () => Promise<T>): Promise<T> => {
@@ -235,6 +282,101 @@ export type DiskLockOptions = {
 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const LEGACY_LOCK_GRACE_MS = 60_000;
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
+
+function isWindowsLockContention(error: unknown): boolean {
+  return (
+    process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(error) ?? "")
+  );
+}
+
+async function retryWindowsLockOperation<T>(operation: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (retries === 8 || !isWindowsLockContention(error)) throw error;
+      await sleep(10);
+    }
+  }
+}
+
+function ownerExited(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+  return false;
+}
+
+async function removeLockOwner(lockPath: string, owner?: string): Promise<void> {
+  if (owner) {
+    await retryWindowsLockOperation(() => unlink(path.join(lockPath, owner))).catch((error) => {
+      if (errorCode(error) !== "ENOENT") throw error;
+    });
+  }
+  await retryWindowsLockOperation(async () => {
+    try {
+      await rmdir(lockPath);
+    } catch (error) {
+      // Windows may report EPERM when a successor has already published a nonempty directory.
+      if (isWindowsLockContention(error) && (await readdir(lockPath)).length > 0) return;
+      throw error;
+    }
+  }).catch((error) => {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(errorCode(error) ?? "")) throw error;
+  });
+}
+
+async function recoverDiskLock(lockPath: string): Promise<boolean> {
+  try {
+    const entries = await retryWindowsLockOperation(() => readdir(lockPath));
+    if (entries.length > 1) return false;
+    const match = entries[0]?.match(/^owner-(\d+)-[a-f0-9-]{36}$/);
+    if (entries.length && (!match || !ownerExited(Number(match[1])))) return false;
+    await removeLockOwner(lockPath, entries[0]);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+}
+
+// The directory lock serializes recovery of the old shared filename across upgraded runners.
+async function recoverLegacyLock(lockPath: string): Promise<boolean> {
+  try {
+    const info = await lstat(lockPath);
+    if (!info.isFile()) return false;
+
+    const raw = await readFile(lockPath, "utf8");
+    try {
+      const owner: { pid?: number; token?: string } | null = JSON.parse(raw);
+      if (!owner || typeof owner.token !== "string" || !ownerExited(owner.pid ?? 0)) return false;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      // The old writer opened the final path before writing its metadata.
+      if (Date.now() - info.mtimeMs < LEGACY_LOCK_GRACE_MS) return false;
+    }
+    const current = await lstat(lockPath);
+    if (
+      !current.isFile() ||
+      current.ino !== info.ino ||
+      current.mtimeMs !== info.mtimeMs ||
+      current.ctimeMs !== info.ctimeMs ||
+      current.size !== info.size
+    )
+      return false;
+
+    await unlink(lockPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+}
 
 export async function withDiskLock<T>(
   stateDir: string,
@@ -244,65 +386,59 @@ export async function withDiskLock<T>(
   const timeoutMs = options.timeoutMs ?? 15_000;
   const pollMs = options.pollMs ?? 50;
   const lockPath = path.join(stateDir, "boop.lock");
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + timeoutMs;
+  const gate = `${lockPath}.d`;
+  const owner = `owner-${process.pid}-${randomUUID()}`;
+  const staging = `${gate}.${owner}.tmp`;
+  const deadline = performance.now() + timeoutMs;
+  const checkDeadline = () => {
+    if (performance.now() >= deadline) throw new Error(`Timed out waiting for lock: ${lockPath}`);
+  };
 
   await mkdir(stateDir, { recursive: true });
-
-  while (true) {
-    try {
-      const handle = await open(lockPath, "wx");
+  await mkdir(staging, { mode: 0o700 });
+  try {
+    await writeFile(path.join(staging, owner), JSON.stringify({ pid: process.pid, token: owner }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    while (true) {
       try {
-        await handle.writeFile(JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8");
-      } finally {
-        await handle.close();
-      }
-      break;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") throw err;
-      try {
-        const raw = await readFile(lockPath, "utf8");
-        // A live worker may have created the file but still be writing its identity.
-        const owner = raw.startsWith("{") && raw.endsWith("}") ? JSON.parse(raw) : null;
-        const pid = owner?.pid;
-        if (
-          Number.isInteger(pid) &&
-          pid > 0 &&
-          pid <= 0x7fffffff &&
-          typeof owner.token === "string"
-        ) {
-          try {
-            process.kill(pid, 0);
-          } catch (error) {
-            if (
-              (error as NodeJS.ErrnoException).code === "ESRCH" &&
-              (await readFile(lockPath, "utf8")) === raw
-            ) {
-              await unlink(lockPath);
-              continue;
-            }
-          }
-        }
+        await rename(staging, gate);
+        break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        if (!(error instanceof SyntaxError)) throw error;
+        if (
+          !["EEXIST", "ENOTEMPTY"].includes(errorCode(error) ?? "") &&
+          !isWindowsLockContention(error)
+        )
+          throw error;
+        checkDeadline();
+        if (!(await recoverDiskLock(gate))) await sleep(pollMs);
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock: ${lockPath}`);
-      }
-      await sleep(pollMs);
     }
+  } catch (error) {
+    await removeLockOwner(staging, owner);
+    throw error;
   }
 
   try {
-    return await fn();
-  } finally {
-    try {
-      const raw = await readFile(lockPath, "utf8");
-      if (raw.includes(token)) await unlink(lockPath);
-    } catch {
-      // Lock was already removed or replaced.
+    // Keep legacy runners excluded using a complete file published without replacing its name.
+    while (true) {
+      try {
+        await link(path.join(gate, owner), lockPath);
+        break;
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        checkDeadline();
+        if (!(await recoverLegacyLock(lockPath))) await sleep(pollMs);
+      }
     }
+    try {
+      return await fn();
+    } finally {
+      const raw = await readFile(lockPath, "utf8");
+      if (JSON.parse(raw)?.token === owner) await unlink(lockPath);
+    }
+  } finally {
+    await removeLockOwner(gate, owner);
   }
 }

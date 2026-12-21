@@ -1,10 +1,14 @@
+import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { isWithinActiveHours } from "./core/guard";
 import { applyMetaAndLedger, evaluateAndBoopAccount } from "./core/runner-core";
 import {
   appendActivity,
+  claimCronPoll,
   getStateDir,
   loadDiskSettings,
   loadDiskState,
+  SCHEDULE_ENV_KEYS,
   saveDiskState,
   withDiskLock,
 } from "./core/state";
@@ -24,12 +28,30 @@ const ADAPTERS: readonly ProviderAdapter[] = [antigravity, claude, codex];
 
 async function runCliBoop(): Promise<void> {
   const dryRun = process.argv.includes("--dry-run");
+  const configArg = process.argv.find((arg) => arg.startsWith("--schedule-config="));
+  if (configArg) {
+    const environment = JSON.parse(
+      await readFile(configArg.slice("--schedule-config=".length), "utf8"),
+    );
+    for (const key of SCHEDULE_ENV_KEYS) {
+      const value = environment?.[key];
+      if (
+        typeof value !== "string" ||
+        value.includes("\0") ||
+        ((key === "BLOOPIE_STATE_DIR" || key === "ORCA_USER_DATA_PATH") && !isAbsolute(value))
+      ) {
+        throw new Error(`Invalid schedule configuration: ${key}`);
+      }
+      process.env[key] = value;
+    }
+  }
+  const cron = !dryRun && process.argv.includes("--cron");
   const stateDir = getStateDir();
 
   await withDiskLock(stateDir, async () => {
     const now = Date.now();
     const settings = await loadDiskSettings(stateDir);
-    const state = await loadDiskState(stateDir);
+    const loadedState = cron ? undefined : await loadDiskState(stateDir);
 
     if (!settings.autoBoopEnabled) {
       return;
@@ -37,6 +59,8 @@ async function runCliBoop(): Promise<void> {
     if (!isWithinActiveHours(now, settings.activeHoursStart, settings.activeHoursEnd)) {
       return;
     }
+    if (cron && !(await claimCronPoll(stateDir, now, settings.pollIntervalMinutes))) return;
+    const state = loadedState ?? (await loadDiskState(stateDir));
 
     let booped = 0;
     let failed = 0;

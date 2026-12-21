@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, execFileSync } from "node:child_process";
+import fs, { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
-import test from "node:test";
+import { delimiter, dirname, join, relative, resolve } from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { build } from "esbuild";
 import type { OrcaWorkerApi } from "orca/worker";
 import { explore } from "../src/core/explore";
 import { shouldBoop as checkBoop, isReadableQuota } from "../src/core/guard";
@@ -17,7 +20,13 @@ import {
 } from "../src/core/os-scheduler";
 import { rankAccount } from "../src/core/priority";
 import { quotaAttemptAfter, quotaRefreshAt } from "../src/core/quota-refresh";
-import { appendActivity, createSerializer, withDiskLock } from "../src/core/state";
+import {
+  appendActivity,
+  claimCronPoll,
+  createSerializer,
+  getStateDir,
+  withDiskLock,
+} from "../src/core/state";
 import { evaluateAutoSwitch } from "../src/core/switcher";
 import activate, { deactivate, formatStatusBar, selectForAutoSwitch } from "../src/main";
 import { computeProviderHeroes } from "../src/panel/app";
@@ -40,6 +49,17 @@ import {
 import { type Action, defaultView, type PanelState } from "../src/shared/protocol";
 import { defaults, parseSettings, settingsSchema } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
+
+function setFixtureEnv(t: TestContext, values: Record<string, string>): void {
+  for (const [key, value] of Object.entries(values)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+}
 
 function shouldBoop(
   account: Parameters<typeof checkBoop>[0],
@@ -511,7 +531,12 @@ test("Antigravity displays stale quota from one account and pool while live quot
     buildProviderSnapshots({
       provider: "antigravity",
       listResult: {
-        providers: { antigravity: { accounts: ["a", "b", "c", "d"].map((id) => ({ id })) } },
+        providers: {
+          antigravity: {
+            accounts: ["a", "b", "c", "d"].map((id) => ({ id })),
+            activeAccountId: rateLimits.antigravity ? "a" : undefined,
+          },
+        },
         rateLimits,
       },
       readings: {
@@ -543,7 +568,11 @@ test("Antigravity displays stale quota from one account and pool while live quot
   const [stale, thirdParty, geminiOnly, missing] = read();
   assert.deepEqual(stale.lastKnownQuota, {
     poolLabel: "Gemini",
-    fiveHour: { remainingPercent: 0, updatedAt: at(-1) },
+    fiveHour: {
+      remainingPercent: 0,
+      updatedAt: at(-1),
+      resetsAt: new Date(now - 1000).toISOString(),
+    },
     weekly: { remainingPercent: 64, updatedAt: at(-420), resetsAt: at(60) },
   });
   assert.equal(thirdParty.lastKnownQuota?.poolLabel, "Claude / GPT");
@@ -552,6 +581,12 @@ test("Antigravity displays stale quota from one account and pool while live quot
   assert.equal(geminiOnly.lastKnownQuota?.weekly?.remainingPercent, 77);
   assert.equal(geminiOnly.lastKnownQuota?.fiveHour, undefined);
   assert.equal(missing.lastKnownQuota, undefined);
+  assert.deepEqual(stale.quotaEstimate, {
+    fiveHour: stale.lastKnownQuota?.fiveHour,
+    weekly: stale.lastKnownQuota?.weekly,
+  });
+  assert.equal(missing.quotaEstimate, undefined);
+  assert.equal(thirdParty.quotaEstimate, undefined);
   assert.equal(stale.readError, "No fresh quota reading available");
   assert.deepEqual(
     [
@@ -581,6 +616,7 @@ test("Antigravity displays stale quota from one account and pool while live quot
     },
   });
   assert.equal(fresh.lastKnownQuota, undefined);
+  assert.equal(fresh.quotaEstimate, undefined);
   assert.equal(fresh.readError, undefined);
   assert.equal(fresh.effectiveRemainingPercent, 86);
   assert.equal(isReadableQuota(fresh), true);
@@ -596,7 +632,7 @@ test("OS schedule uses quoted paths, removes only its entry and never overwrites
     logPath: "/tmp/boop.log",
   };
   const line = buildCronLine(opts);
-  const existing = "0 0 * * * run # orca-boop-other\n";
+  const existing = "# Keep this comment\n\n0 0 * * * run # orca-boop-other\n";
   assert.equal(updateCrontab(updateCrontab(existing, line), null), existing);
   assert.match(buildLaunchdPlist(opts), /a&amp;b/);
   assert.match(buildWindowsTaskArgs({ ...opts, wake: true }).args.join(" "), /WakeToRun/);
@@ -605,27 +641,67 @@ test("OS schedule uses quoted paths, removes only its entry and never overwrites
     platform: "linux",
     async run(_, args) {
       calls.push(args[0]);
-      throw new Error("permission denied");
+      throw Object.assign(new Error("permission denied"), {
+        code: 1,
+        stderr: "crontab: can't open 'root': Permission denied\n",
+      });
     },
   });
   assert.equal(result.ok, false);
   assert.deepEqual(calls, ["-l"]);
 });
 
+test("cron reads Vixie and BusyBox absence diagnostics before creating a job", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-empty-cron-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = {
+    enabled: true,
+    intervalMinutes: 35,
+    nodePath: process.execPath,
+    scriptPath: join(dir, "cli.mjs"),
+    logPath: join(dir, "cli.log"),
+    stateDir: dir,
+  };
+  for (const [code, stderr, absent] of [
+    [1, "no crontab for root\n", true],
+    [1, "crontab: can't open 'root': No such file or directory\n", true],
+    [1, "crontab: unexpected read failure\n", false],
+    [1, "no crontab for root\nPermission denied\n", false],
+    [2, "no crontab for root\n", false],
+  ] as const) {
+    const writes: string[] = [];
+    const result = await syncOsSchedule(options, {
+      platform: "linux",
+      async run(_file, args, options) {
+        if (args[0] === "-l") throw Object.assign(new Error(stderr), { code, stderr });
+        writes.push(options?.input ?? "");
+        return "";
+      },
+    });
+    assert.equal(result.ok, absent, result.error);
+    assert.equal(writes.length, absent ? 1 : 0);
+    if (absent) assert.match(writes[0], /^\* \* \* \* \* .* # bloopie\n$/);
+  }
+});
+
 test("Linux cron uses a short launcher even with a long desktop PATH", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "boop-cron-"));
-  const previous = process.env.PATH;
-  process.env.PATH = Array(200).fill("/directory with spaces").join(":");
-  t.after(async () => {
-    if (previous === undefined) delete process.env.PATH;
-    else process.env.PATH = previous;
-    await rm(dir, { recursive: true, force: true });
+  const dir = await mkdtemp(join(tmpdir(), "bloopie cron 水 ' &-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const orca = join("relative folder", "orca-ide");
+  const data = join("relative folder", "Orca 水");
+  const desktopPath = Array(200).fill("directory with spaces").join(delimiter);
+  setFixtureEnv(t, {
+    PATH: desktopPath,
+    BLOOPIE_STATE_DIR: relative(process.cwd(), dir),
+    ORCA_BOOP_STATE_DIR: "legacy-state",
+    ORCA_CLI_COMMAND: orca,
+    ORCA_USER_DATA_PATH: data,
   });
-  let crontab = "0 0 * * * existing\n";
+  let crontab = "0 0 * * * existing\n*/5 * * * * legacy # orca-boop\n";
   const options = {
     enabled: true,
     nodePath: process.execPath,
-    scriptPath: join(dir, "cli.mjs"),
+    scriptPath: relative(process.cwd(), join(dir, "cli.mjs")),
     logPath: join(dir, "log"),
     intervalMinutes: 10,
   };
@@ -637,14 +713,123 @@ test("Linux cron uses a short launcher even with a long desktop PATH", async (t)
       return "";
     },
   };
+  await writeFile(join(dir, "cron-launch.sh"), "legacy launcher\n");
+  assert.equal(await isOsScheduleEnabled(deps), true);
   assert.equal((await syncOsSchedule(options, deps)).ok, true);
   assert.ok(crontab.length < 1000);
-  assert.match(crontab, /cron-launch\.sh/);
-  assert.ok((await readFile(join(dir, "cron-launch.sh"), "utf8")).includes(process.env.PATH));
+  assert.match(crontab, /cron-poll\.sh/);
+  const launcher = await readFile(join(dir, "cron-poll.sh"), "utf8");
+  assert.ok(
+    launcher.includes(
+      desktopPath
+        .split(delimiter)
+        .map((entry) => resolve(entry))
+        .join(delimiter),
+    ),
+  );
+  assert.match(launcher, / --cron\n$/);
+  await assert.rejects(readFile(join(dir, "cron-launch.sh")), { code: "ENOENT" });
+  if (process.platform === "linux") {
+    await writeFile(
+      join(dir, "cli.mjs"),
+      `
+      console.log(JSON.stringify([process.env.BLOOPIE_STATE_DIR, process.env.ORCA_CLI_COMMAND,
+        process.env.ORCA_USER_DATA_PATH, process.argv[2]]));
+    `,
+    );
+    const { stdout } = await promisify(execFile)("/bin/sh", [join(dir, "cron-poll.sh")], {
+      cwd: dir,
+      env: { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH },
+    });
+    assert.deepEqual(JSON.parse(stdout), [dir, resolve(orca), resolve(data), "--cron"]);
+  }
   assert.equal(await isOsScheduleEnabled(deps), true);
   assert.equal((await syncOsSchedule({ ...options, enabled: false }, deps)).ok, true);
   assert.equal(crontab, "0 0 * * * existing\n");
-  await assert.rejects(readFile(join(dir, "cron-launch.sh")));
+  await assert.rejects(readFile(join(dir, "cron-poll.sh")));
+});
+
+test("both Windows task variants register absolute paths and an allowlisted runner config", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie task 水 &-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const orca = join("relative folder", "orca-ide.exe");
+  const desktopPath = join("relative folder", "bin");
+  const data = join("relative folder", "Orca 水");
+  setFixtureEnv(t, {
+    BLOOPIE_STATE_DIR: relative(process.cwd(), dir),
+    ORCA_BOOP_STATE_DIR: "legacy-state",
+    ORCA_CLI_COMMAND: orca,
+    ORCA_USER_DATA_PATH: data,
+    PATH: desktopPath,
+    UNRELATED_TOKEN: "fixture",
+  });
+  assert.equal(
+    getStateDir({ ORCA_BOOP_STATE_DIR: "legacy-state" }, "win32"),
+    resolve("legacy-state"),
+  );
+  const script = join(dir, "fixture 水.mjs");
+  const config = join(dir, "windows-schedule.json");
+  const options = {
+    enabled: true,
+    intervalMinutes: 35,
+    scriptPath: relative(process.cwd(), script),
+  };
+  for (const wake of [false, true]) {
+    const calls: string[] = [];
+    const result = await syncOsSchedule(
+      { ...options, wake },
+      {
+        platform: "win32",
+        async run(file, args, options) {
+          calls.push(file);
+          if (file === "schtasks") {
+            assert.deepEqual(args, ["/Delete", "/F", "/TN", "OrcaBoop"]);
+          } else {
+            assert.equal(options?.env?.BLOOPIE_NODE, process.execPath);
+            assert.equal(options?.env?.BLOOPIE_ARGS, `"${script}" --schedule-config="${config}"`);
+            assert.equal(options?.env?.BLOOPIE_INTERVAL, "35");
+            assert.equal(args.join(" ").includes("WakeToRun"), wake);
+            assert.equal(args.join(" ").includes(dir), false);
+          }
+          return "";
+        },
+      },
+    );
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(calls, ["powershell.exe", "schtasks"]);
+    assert.deepEqual(JSON.parse(await readFile(config, "utf8")), {
+      BLOOPIE_STATE_DIR: dir,
+      ORCA_CLI_COMMAND: resolve(orca),
+      ORCA_USER_DATA_PATH: resolve(data),
+      PATH: resolve(desktopPath),
+    });
+  }
+  const calls: string[] = [];
+  const failed = await syncOsSchedule(options, {
+    platform: "win32",
+    async run(file) {
+      calls.push(file);
+      throw new Error("Task Scheduler denied registration");
+    },
+  });
+  assert.deepEqual(failed, { ok: false, error: "Task Scheduler denied registration" });
+  assert.deepEqual(calls, ["powershell.exe"]);
+  const removed: string[] = [];
+  const uninstall = await syncOsSchedule(
+    { ...options, enabled: false },
+    {
+      platform: "win32",
+      async run(file, args) {
+        assert.equal(file, "schtasks");
+        assert.deepEqual(args.slice(0, 3), ["/Delete", "/F", "/TN"]);
+        removed.push(args[3]);
+        return "";
+      },
+    },
+  );
+  assert.equal(uninstall.ok, true, uninstall.error);
+  assert.deepEqual(removed, ["OrcaBoop", "Bloopie"]);
+  await assert.rejects(readFile(config), { code: "ENOENT" });
 });
 
 test("Windows runner creates and removes a native Task Scheduler job", {
@@ -672,6 +857,7 @@ test("Windows runner creates and removes a native Task Scheduler job", {
 
 test("worker RPC persists view and metadata, blocks duplicate boops, and refreshes after switch", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "orca-boop-test-"));
+  setFixtureEnv(t, { PATH: dir });
   const old = process.env.ORCA_BOOP_STATE_DIR;
   process.env.ORCA_BOOP_STATE_DIR = dir;
   t.after(async () => {
@@ -805,6 +991,180 @@ test("disk lock recovers immediately after its owner exits and respects a live o
     /Timed out waiting for lock/,
   );
   assert.equal(await readFile(lock, "utf8"), live);
+});
+
+test("orphaned partial locks recover across processes only after the legacy publication grace period", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-lock-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lock = join(dir, "boop.lock");
+  await writeFile(lock, "");
+  await assert.rejects(
+    withDiskLock(dir, async () => assert.fail("Reaped a fresh legacy lock"), {
+      timeoutMs: 15,
+      pollMs: 1,
+    }),
+    /Timed out waiting for lock/,
+  );
+  const old = new Date(Date.now() - 120_000);
+  await utimes(lock, old, old);
+  await withDiskLock(dir, async () => {
+    assert.equal(JSON.parse(await readFile(lock, "utf8")).pid, process.pid);
+  });
+  await writeFile(lock, '{"token":');
+  await utimes(lock, old, old);
+
+  const module = join(dir, "state.mjs");
+  await build({
+    entryPoints: ["src/core/state.ts"],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    outfile: module,
+  });
+  const deadPid = Number(
+    execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }),
+  );
+  const gate = join(dir, "boop.lock.d");
+  await mkdir(gate);
+  await writeFile(join(gate, `owner-${deadPid}-00000000-0000-4000-8000-000000000000`), "");
+  const worker = join(dir, "worker.mjs");
+  await writeFile(
+    worker,
+    `
+    import assert from "node:assert/strict";
+    import { existsSync } from "node:fs";
+    import { readFile, unlink, writeFile } from "node:fs/promises";
+    import { setTimeout } from "node:timers/promises";
+    import { withDiskLock } from "./state.mjs";
+    await writeFile("ready-" + process.argv[2], "");
+    while (!existsSync("start")) await setTimeout(2);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await withDiskLock(process.cwd(), async () => {
+        assert.equal(JSON.parse(await readFile("boop.lock", "utf8")).pid, process.pid);
+        await writeFile("active", "", { flag: "wx" });
+        await setTimeout(8);
+        await unlink("active");
+      }, { pollMs: 1 });
+    }
+  `,
+  );
+  const execute = promisify(execFile);
+  const workers = Promise.all(
+    Array.from({ length: 4 }, (_, index) =>
+      execute(process.execPath, [worker, String(index)], { cwd: dir, timeout: 10_000 }),
+    ),
+  );
+  await Promise.race([
+    workers,
+    (async () => {
+      const deadline = performance.now() + 8_000;
+      while ((await readdir(dir)).filter((name) => name.startsWith("ready-")).length < 4) {
+        assert.ok(performance.now() < deadline, "Workers did not reach the start barrier");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await writeFile(join(dir, "start"), "");
+    })(),
+  ]);
+  await workers;
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+});
+
+test("Windows lock cleanup retries sharing errors and reports persistent access denial", {
+  skip: process.platform !== "win32",
+  timeout: 5000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-lock-denied-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const gate = join(dir, "boop.lock.d");
+  const rmdir = fs.rmdir;
+  const denied = Object.assign(new Error("fixture directory access denied"), { code: "EPERM" });
+  let attempts = 0;
+  let persistent = false;
+  const remove = t.mock.method(fs, "rmdir", async (target: Parameters<typeof rmdir>[0]) => {
+    if (target === gate && (++attempts === 1 || persistent)) throw denied;
+    return rmdir(target);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await withDiskLock(dir, async () => "released"), "released");
+    assert.equal(attempts, 2);
+    await assert.rejects(readdir(gate), { code: "ENOENT" });
+
+    await mkdir(gate);
+    persistent = true;
+    attempts = 0;
+    await assert.rejects(
+      withDiskLock(dir, async () => assert.fail("Entered an inaccessible lock")),
+      denied,
+    );
+    assert.ok(attempts > 1);
+  } finally {
+    remove.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("cron cadence persists all supported intervals across hours and resets after clock rollback", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-cadence-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const minuteMs = 60_000;
+  const start = Date.UTC(2026, 0, 1, 5, 59);
+  for (let interval = 2; interval <= 60; interval++) {
+    const stateDir = join(dir, String(interval));
+    const tick = (minutes: number, jitter = 0) =>
+      withDiskLock(stateDir, () =>
+        claimCronPoll(stateDir, start + minutes * minuteMs + jitter, interval),
+      );
+    assert.equal(await tick(0, 3_000), true, `interval ${interval}`);
+    assert.equal(await tick(interval - 1, 4_000), false, `interval ${interval}`);
+    assert.equal(await tick(interval), true, `interval ${interval}`);
+    assert.equal(await tick(interval), false, `interval ${interval}`);
+    assert.equal(await tick(-1), true, `interval ${interval}`);
+    assert.equal(await tick(interval - 2), false, `interval ${interval}`);
+  }
+});
+
+test("scheduled CLI loads the registered state from another cwd and cron skips ahead of provider state", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie runner 水-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = join(dir, "custom state");
+  await mkdir(stateDir);
+  const config = join(dir, "schedule.json");
+  const cli = join(dir, "cli.mjs");
+  await build({
+    entryPoints: ["src/cli-boop.ts"],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    outfile: cli,
+  });
+  const settings = JSON.stringify({ ...defaults, autoBoopEnabled: true, pollIntervalMinutes: 35 });
+  await writeFile(join(stateDir, "settings.json"), settings);
+  await writeFile(join(stateDir, "state.json"), "invalid JSON");
+  await writeFile(join(stateDir, "cron-last-poll.json"), String(Math.floor(Date.now() / 60_000)));
+  await writeFile(
+    config,
+    JSON.stringify({
+      BLOOPIE_STATE_DIR: stateDir,
+      ORCA_CLI_COMMAND: "",
+      ORCA_USER_DATA_PATH: join(dir, "orca"),
+      PATH: "",
+    }),
+  );
+  const execute = promisify(execFile);
+  const options = { cwd: dir, env: { ...process.env, BLOOPIE_STATE_DIR: join(dir, "wrong") } };
+  const flags = [cli, `--schedule-config=${config}`];
+  const skipped = await execute(process.execPath, [...flags, "--cron"], options);
+  assert.equal(skipped.stdout, "");
+  assert.equal(await readFile(join(stateDir, "settings.json"), "utf8"), settings);
+  await assert.rejects(execute(process.execPath, flags, options), /cli-boop fatal.*JSON/);
+  await assert.rejects(
+    execute(process.execPath, [cli], {
+      cwd: dir,
+      env: { ...options.env, BLOOPIE_STATE_DIR: stateDir },
+    }),
+    /cli-boop fatal.*JSON/,
+  );
 });
 
 test("worker and runner serialize disk writes and recover after a rejected operation", async (t) => {

@@ -3,11 +3,31 @@ import { test } from "node:test";
 import {
   formatLastReadAge,
   formatLocalReset,
+  formatQuotaEstimate,
   needsAntigravitySwitch,
   resolveFiveHourTimerLabel,
   resolveWeeklyDisplay,
 } from "../src/panel/components/AccountRow";
 import { account, at, now } from "./fixtures";
+
+test("quota estimates count down to each recorded reset", () => {
+  const reading = { remainingPercent: 65, updatedAt: at(-39 * 60), resetsAt: at(1) };
+  assert.equal(
+    formatQuotaEstimate(reading, now),
+    "~65% left · last read 39h ago · est. reset in 1m",
+  );
+  assert.equal(
+    formatQuotaEstimate(reading, now + 30_000),
+    "~65% left · last read 39h ago · est. reset in <1m",
+  );
+  assert.equal(
+    formatQuotaEstimate({ ...reading, resetsAt: at(2 * 1440 + 19 * 60) }, now),
+    "~65% left · last read 39h ago · est. reset in 2d 19h",
+  );
+  assert.equal(formatQuotaEstimate(reading, now + 60_000), "Reset passed · awaiting reading");
+  assert.equal(formatQuotaEstimate({ ...reading, resetsAt: undefined }, now), "Quota unverified");
+  assert.equal(formatQuotaEstimate(undefined, now), "No reading yet");
+});
 
 test("inactive Antigravity needs a switch even when its 5h window is idle", () => {
   const idle = account({ provider: "antigravity", fiveHourUsedPercent: 0, fiveHourResetsAt: null });

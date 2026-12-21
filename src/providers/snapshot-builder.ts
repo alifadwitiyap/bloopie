@@ -51,7 +51,7 @@ function lookupAntigravityHistory(
       const { remainingPercent } = computePercentPair(usedPercent);
       if (remainingPercent === null || updatedAt === null) continue;
       latestTimestamp = timestamp;
-      const resetsAt = reset !== null && reset * 1000 > nowMs ? epochToIso(reset, "s") : null;
+      const resetsAt = reset === null ? null : epochToIso(reset, "s");
       latest = { remainingPercent, updatedAt, ...(resetsAt ? { resetsAt } : {}) };
     }
     return latest;
@@ -258,13 +258,19 @@ export function buildProviderSnapshots(options: BuildSnapshotsOptions): AccountQ
             })
             .find(Boolean)
         : null;
-    const lastKnownQuota =
-      options.provider === "antigravity" &&
+    const isActiveInOrca = activeId === account.id;
+    const hasNoCurrentQuota =
       fiveHour.remainingPercent === null &&
       fiveHour.resetsAt === null &&
       weekly.remainingPercent === null &&
-      weekly.resetsAt === null
+      weekly.resetsAt === null;
+    const antigravityHistory =
+      options.provider === "antigravity" && (!isActiveInOrca || hasNoCurrentQuota)
         ? lookupAntigravityHistory(options.readings, account.id, nowMs)
+        : undefined;
+    const lastKnownQuota =
+      options.provider === "antigravity" && hasNoCurrentQuota
+        ? antigravityHistory
         : weeklyHistory?.resetsAt &&
             weeklyHistory.remainingPercent !== null &&
             weeklyHistory.updatedAtMs !== null &&
@@ -283,7 +289,7 @@ export function buildProviderSnapshots(options: BuildSnapshotsOptions): AccountQ
       accountId: account.id,
       label,
       email: account.email?.trim() || undefined,
-      isActiveInOrca: activeId !== null && activeId === account.id,
+      isActiveInOrca,
       profileDir,
       ...(options.provider === "codex" && account.workspaceAccountId?.trim()
         ? { workspaceAccountId: account.workspaceAccountId.trim() }
@@ -303,6 +309,14 @@ export function buildProviderSnapshots(options: BuildSnapshotsOptions): AccountQ
         weekly.remainingPercent,
       ),
       ...(lastKnownQuota ? { lastKnownQuota } : {}),
+      ...(!isActiveInOrca && antigravityHistory?.poolLabel === "Gemini"
+        ? {
+            quotaEstimate: {
+              fiveHour: antigravityHistory.fiveHour,
+              weekly: antigravityHistory.weekly,
+            },
+          }
+        : {}),
       modelPools,
       availableModels: options.availableModels,
       fetchedAt,

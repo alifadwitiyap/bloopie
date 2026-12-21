@@ -270,6 +270,19 @@ test("adaptive clock picks nearest future reset/cooldown, caps at 60s, and pause
   assert.equal(nextClockDelayMs([], now), 60_000);
   assert.equal(nextClockDelayMs([accounts[0]], now), 60_000);
   assert.equal(nextClockDelayMs(accounts, now), 12_500);
+  assert.equal(
+    nextClockDelayMs(
+      [
+        account({
+          quotaEstimate: {
+            weekly: { remainingPercent: 65, updatedAt: at(-300), resetsAt: at(0.5) },
+          },
+        }),
+      ],
+      now,
+    ),
+    30_000,
+  );
 
   let nextId = 1;
   const timers = new Map<number, { fn: () => void; ms: number }>();

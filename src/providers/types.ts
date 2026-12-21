@@ -39,6 +39,7 @@ export interface AccountQuotaSnapshot {
     fiveHour?: HistoricalQuotaReading;
     weekly?: HistoricalQuotaReading;
   };
+  quotaEstimate?: Pick<NonNullable<AccountQuotaSnapshot["lastKnownQuota"]>, "fiveHour" | "weekly">;
   modelPools?: ModelQuotaPool[]; // Optional per-model quota pools (e.g., Antigravity Gemini vs Claude/GPT)
   availableModels: string[]; // Orca built-in models accessible by this account
   fetchedAt: string; // ISO-8601 UTC timestamp
