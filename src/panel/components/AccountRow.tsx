@@ -101,7 +101,7 @@ export function formatLastReadAge(iso: string | null | undefined, now: number): 
 export function formatQuotaEstimate(
   reading: NonNullable<Ranked["quotaEstimate"]>["fiveHour"],
   now: number,
-): string {
+): string | { percent: string; age: string; countdown: string } {
   if (!reading) return "No reading yet";
   const reset = Date.parse(reading.resetsAt ?? "");
   if (reset <= now) return "Reset passed · awaiting reading";
@@ -109,7 +109,7 @@ export function formatQuotaEstimate(
   const percent = formatPercent(reading.remainingPercent);
   const countdown = formatCountdown(reading.resetsAt, now);
   if (countdown === "--" || !age || percent === "--") return "Quota unverified";
-  return `~${percent} left · last read ${age} ago · est. reset in ${countdown}`;
+  return { percent, age, countdown };
 }
 
 function findPastKnownReset(
@@ -466,19 +466,44 @@ export function AccountRow({
       <div class="mt-2.5 space-y-2">
         {(() => {
           if (switchToRefresh) {
+            const five = formatQuotaEstimate(account.quotaEstimate?.fiveHour, now);
+            const weekly = formatQuotaEstimate(account.quotaEstimate?.weekly, now);
+            const sharedAge =
+              typeof five !== "string" && typeof weekly !== "string" && five.age === weekly.age
+                ? five.age
+                : null;
             return (
-              <dl class="space-y-1 text-[12px]">
-                {(["fiveHour", "weekly"] as const).map((window) => (
-                  <div key={window} class="flex flex-wrap items-baseline gap-x-2">
-                    <dt class="font-semibold text-ink">
-                      {window === "fiveHour" ? "5h" : "Weekly"}
-                    </dt>
-                    <dd class="tabular-nums text-ink-muted">
-                      {formatQuotaEstimate(account.quotaEstimate?.[window], now)}
-                    </dd>
+              <div class="space-y-1.5 text-[12px] tabular-nums text-ink-muted">
+                {(
+                  [
+                    ["5h", five],
+                    ["Weekly", weekly],
+                  ] as const
+                ).map(([label, estimate]) => (
+                  <div key={label} class="flex flex-wrap items-baseline justify-between gap-x-2">
+                    <span class="font-semibold text-ink">
+                      {label}
+                      {typeof estimate !== "string" && ` · ~${estimate.percent} left`}
+                    </span>
+                    {typeof estimate === "string" ? (
+                      <span>{estimate}</span>
+                    ) : (
+                      <>
+                        <span>
+                          Est. reset in <span class="whitespace-nowrap">{estimate.countdown}</span>
+                        </span>
+                        {!sharedAge && <span class="w-full">Last read {estimate.age} ago</span>}
+                      </>
+                    )}
                   </div>
                 ))}
-              </dl>
+                {sharedAge && (
+                  <div class="flex items-center gap-1 border-t border-line pt-1.5">
+                    <Clock size={13} aria-hidden="true" />
+                    Last read {sharedAge} ago
+                  </div>
+                )}
+              </div>
             );
           }
 
