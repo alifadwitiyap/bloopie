@@ -2092,7 +2092,7 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
     async fetchAccounts(options) {
       const [list, readings, availableModels] = await Promise.all([
         fetchOrcaAccountList(),
-        readUsageReadings(),
+        options?.readings ?? readUsageReadings(),
         listAvailableModels()
       ]);
       const listResult = list.data;
@@ -3232,6 +3232,8 @@ async function activate(orca) {
   const stateDir = getStateDir();
   const serialize = createSerializer();
   const disposables = [];
+  const scheduleEnabled = isOsScheduleEnabled();
+  const hostSettings = readHostSettings();
   let settings = { ...defaults };
   let persisted = await loadDiskState(stateDir);
   let accounts = [];
@@ -3265,9 +3267,9 @@ async function activate(orca) {
       return { ...defaults, autoBoopEnabled: false };
     }
   }
-  settings = await readHostSettings();
+  settings = await hostSettings;
   await saveDiskSettings(settings, stateDir);
-  persisted.osScheduled = await isOsScheduleEnabled();
+  persisted.osScheduled = await scheduleEnabled;
   async function persist() {
     await saveDiskState(persisted, stateDir);
     try {
@@ -3314,13 +3316,15 @@ async function activate(orca) {
       tone: bar.tone,
       tooltip: bar.tooltip
     }).catch(() => void 0);
+    return state;
   }
   function readAccounts() {
+    const readings = readUsageReadings();
     return Promise.all(
       ADAPTERS.map(async (adapter) => {
         try {
           const [snaps, available] = await Promise.all([
-            adapter.fetchAccounts(),
+            adapter.fetchAccounts({ readings }),
             adapter.listAvailableModels().catch(() => [])
           ]);
           return { id: adapter.id, snaps, available };
@@ -3367,10 +3371,7 @@ async function activate(orca) {
     updateSchedule();
   }
   function refreshPanel() {
-    panelRefresh ??= updateAccounts(false).then(() => {
-      emit();
-      return panelState();
-    }).finally(() => {
+    panelRefresh ??= updateAccounts(false).then(emit).finally(() => {
       panelRefresh = void 0;
     });
     return panelRefresh;
@@ -3464,6 +3465,7 @@ async function activate(orca) {
         now,
         (keys) => startQuotaRefresh(void 0, keys)
       );
+      if (!selection.best || selection.active?.accountId === selection.best.accountId) continue;
       const providerActive = await detectProviderActive(provider);
       const decision = evaluateAutoSwitch(
         { provider, accounts, settings, now, providerActive },
@@ -3530,8 +3532,7 @@ async function activate(orca) {
       }
       if (!manualBatch) await runAutoSwitchLocked();
       await persist();
-      emit();
-      return panelState();
+      return emit();
     });
   }
   async function boopOne(key, force) {
@@ -3580,8 +3581,7 @@ async function activate(orca) {
       logEvent(msg, "info");
       await notify("Bloopie \xB7 Switched", msg, "info");
       await persist();
-      emit();
-      return panelState();
+      return emit();
     });
   }
   async function applySettingsPatch(patch) {
@@ -3595,8 +3595,7 @@ async function activate(orca) {
       settings = merged;
       await saveDiskSettings(settings, stateDir);
       updateSchedule();
-      emit();
-      return panelState();
+      return emit();
     });
   }
   async function handleDue(target, context) {
@@ -3705,8 +3704,7 @@ async function activate(orca) {
             accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
             updateSchedule();
             await persist();
-            emit();
-            return panelState();
+            return emit();
           });
         }
         case "settings":
@@ -3715,8 +3713,7 @@ async function activate(orca) {
           return transaction(async () => {
             persisted.uiViewState = sanitizeViewState(action.view);
             await persist();
-            emit();
-            return panelState();
+            return emit();
           });
         }
         case "schedule":

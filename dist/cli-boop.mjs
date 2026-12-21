@@ -1610,7 +1610,7 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
     async fetchAccounts(options) {
       const [list, readings, availableModels] = await Promise.all([
         fetchOrcaAccountList(),
-        readUsageReadings(),
+        options?.readings ?? readUsageReadings(),
         listAvailableModels()
       ]);
       const listResult = list.data;
