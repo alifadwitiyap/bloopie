@@ -12,7 +12,7 @@ import { render } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { compareRecommendationPriority, explore } from "../core/explore";
 import { parseMs } from "../core/guard";
-import { hasRecommendationQuota, rankAccount, rankAccounts } from "../core/priority";
+import { hasRecommendationQuota, rankAccounts } from "../core/priority";
 import {
   type Account,
   type AccountMeta,
@@ -69,7 +69,7 @@ export function computeProviderHeroes(
   accounts: Account[],
   settings: Settings,
   now: number,
-): { heroes: HeroEntry[]; ranks: Map<string, number> } {
+): { heroes: HeroEntry[]; ranks: Map<string, number>; totalIdleCount: number } {
   const byProvider = new Map<string, Account[]>();
   for (const account of accounts) {
     const list = byProvider.get(account.provider) ?? [];
@@ -80,6 +80,7 @@ export function computeProviderHeroes(
   const providers = Array.from(byProvider.keys()).sort((a, b) => a.localeCompare(b));
   const heroes: HeroEntry[] = [];
   const ranks = new Map<string, number>();
+  let totalIdleCount = 0;
 
   for (const provider of providers) {
     const ranked = rankAccounts(byProvider.get(provider) ?? [], settings, now);
@@ -115,9 +116,12 @@ export function computeProviderHeroes(
             )[0]
         : undefined;
     const readyCount = eligible.filter((account) => !account.isActiveInOrca).length;
-    const sleepyCount = ranked.filter(
-      (account) => account.status === "idle" && !account.isActiveInOrca,
-    ).length;
+    let sleepyCount = 0;
+    for (const account of ranked) {
+      if (account.status !== "idle") continue;
+      totalIdleCount++;
+      if (!account.isActiveInOrca) sleepyCount++;
+    }
     heroes.push({
       provider,
       active,
@@ -128,7 +132,7 @@ export function computeProviderHeroes(
     });
   }
 
-  return { heroes, ranks };
+  return { heroes, ranks, totalIdleCount };
 }
 
 export function nextClockDelayMs(accounts: Account[], now: number): number {
@@ -577,7 +581,7 @@ export function App() {
     [panelState.accounts, cutoff, now],
   );
 
-  const { heroes, ranks } = useMemo(
+  const { heroes, ranks, totalIdleCount } = useMemo(
     () => computeProviderHeroes(displayAccounts, panelState.settings, now),
     [displayAccounts, panelState.settings, now],
   );
@@ -608,16 +612,11 @@ export function App() {
   );
 
   const exploration = useMemo(
-    () => explore(displayAccounts, view, panelState.settings, now),
-    [displayAccounts, view, panelState.settings, now],
-  );
-
-  const totalIdleCount = useMemo(
     () =>
-      displayAccounts.filter(
-        (account) => rankAccount(account, panelState.settings, now).status === "idle",
-      ).length,
-    [displayAccounts, panelState.settings, now],
+      !loading && effectiveProviderFilter
+        ? explore(displayAccounts, view, panelState.settings, now)
+        : null,
+    [loading, effectiveProviderFilter, displayAccounts, view, panelState.settings, now],
   );
 
   const staleConfiguredModels = useMemo(() => {
@@ -881,7 +880,7 @@ export function App() {
               refreshing={isRefreshing}
             />
 
-            {effectiveProviderFilter === "" ? (
+            {exploration === null ? (
               <DroneView
                 heroes={heroes}
                 now={now}

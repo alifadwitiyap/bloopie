@@ -1,3 +1,5 @@
+import type { UsageReadingsFile } from "./quota-store";
+
 export interface ModelQuotaPool {
   poolId: string; // e.g., "gemini", "claude-gpt", "sonnet", "all-models"
   label: string; // Human-readable label shown in filter & group-by
@@ -59,7 +61,10 @@ export interface ProviderAdapter {
   isInstalled(): Promise<boolean>;
   listAvailableModels(): Promise<string[]>; // Reads Orca built-in model catalog / CLI models
   supportsIsolatedProfile(): boolean;
-  fetchAccounts(options?: { persistQuota?: boolean }): Promise<AccountQuotaSnapshot[]>;
+  fetchAccounts(options?: {
+    persistQuota?: boolean;
+    readings?: Promise<UsageReadingsFile | null>;
+  }): Promise<AccountQuotaSnapshot[]>;
   switchAccount(accountId: string): Promise<{ ok: boolean; error?: string }>;
   sendBoop(
     account: AccountQuotaSnapshot,

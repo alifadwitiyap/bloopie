@@ -26,7 +26,7 @@ import { detectProviderActive, evaluateAutoSwitch, switchAccount } from "./core/
 import { antigravity, readAntigravityQuota } from "./providers/antigravity";
 import { claude } from "./providers/claude";
 import { codex, readCodexQuota } from "./providers/codex";
-import { saveQuotaProbe } from "./providers/orca-accounts";
+import { readUsageReadings, saveQuotaProbe } from "./providers/orca-accounts";
 import type { AccountQuotaSnapshot, ProviderAdapter } from "./providers/types";
 import { type Account, type Action, accountKey, type PanelState } from "./shared/protocol";
 import { defaults, parseSettings, type Settings } from "./shared/settings";
@@ -130,6 +130,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const serialize = createSerializer();
   const disposables: Disposable[] = [];
 
+  const scheduleEnabled = isOsScheduleEnabled();
+  const hostSettings = readHostSettings();
   let settings: Settings = { ...defaults };
   let persisted: PersistedState = await loadDiskState(stateDir);
   let accounts: Account[] = [];
@@ -170,9 +172,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  settings = await readHostSettings();
+  settings = await hostSettings;
   await saveDiskSettings(settings, stateDir);
-  persisted.osScheduled = await isOsScheduleEnabled();
+  persisted.osScheduled = await scheduleEnabled;
 
   async function persist(): Promise<void> {
     await saveDiskState(persisted, stateDir);
@@ -220,7 +222,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return JSON.parse(JSON.stringify(state));
   }
 
-  function emit(): void {
+  function emit(): PanelState {
     const state = panelState();
     orca.panels.post("boop.changed", state);
     const bar = formatStatusBar(accounts, settings, Date.now());
@@ -232,14 +234,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         tooltip: bar.tooltip,
       })
       .catch(() => undefined);
+    return state;
   }
 
   function readAccounts() {
+    const readings = readUsageReadings();
     return Promise.all(
       ADAPTERS.map(async (adapter) => {
         try {
           const [snaps, available] = await Promise.all([
-            adapter.fetchAccounts(),
+            adapter.fetchAccounts({ readings }),
             adapter.listAvailableModels().catch(() => [] as string[]),
           ]);
           return { id: adapter.id, snaps, available };
@@ -298,10 +302,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function refreshPanel(): Promise<PanelState> {
     panelRefresh ??= updateAccounts(false)
-      .then(() => {
-        emit();
-        return panelState();
-      })
+      .then(emit)
       .finally(() => {
         panelRefresh = undefined;
       });
@@ -413,6 +414,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const selection = selectForAutoSwitch(accounts, provider, settings, now, (keys) =>
         startQuotaRefresh(undefined, keys),
       );
+      if (!selection.best || selection.active?.accountId === selection.best.accountId) continue;
       const providerActive = await detectProviderActive(provider);
       const decision = evaluateAutoSwitch(
         { provider, accounts, settings, now, providerActive },
@@ -500,8 +502,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       if (!manualBatch) await runAutoSwitchLocked();
       await persist();
-      emit();
-      return panelState();
+      return emit();
     });
   }
 
@@ -552,8 +553,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       logEvent(msg, "info");
       await notify("Bloopie · Switched", msg, "info");
       await persist();
-      emit();
-      return panelState();
+      return emit();
     });
   }
 
@@ -571,8 +571,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       settings = merged;
       await saveDiskSettings(settings, stateDir);
       updateSchedule();
-      emit();
-      return panelState();
+      return emit();
     });
   }
 
@@ -708,8 +707,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
             updateSchedule();
             await persist();
-            emit();
-            return panelState();
+            return emit();
           });
         }
         case "settings":
@@ -718,8 +716,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           return transaction(async () => {
             persisted.uiViewState = sanitizeViewState(action.view);
             await persist();
-            emit();
-            return panelState();
+            return emit();
           });
         }
         case "schedule":
