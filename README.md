@@ -6,7 +6,7 @@
 
 **Auto-prime idle 5-hour AI usage timers, factor weekly limits, monitor active accounts across providers, and switch accounts natively in Orca.**
 
-`v1.4.0` · `Orca >=1.4.248` · `Node >=20` · `MIT License`
+`v1.4.2` · `Orca >=1.4.248` · `Node >=20` · `MIT License`
 
 [Features](#features) · [Previews](#previews) · [How It Works](#how-it-works) · [Installation](#installation) · [Commands](#commands) · [Settings](#settings) · [Development](#development)
 
@@ -85,14 +85,16 @@ Once listed in the catalog, install directly from **Settings → Plugins** in Or
 Clone the repository, build the bundle, and load it with the Orca CLI:
 
 ```sh
-git clone https://github.com/alifadwitiyap/orca-boop.git
-cd orca-boop
+git clone https://github.com/alifadwitiyap/bloopie.git
+cd bloopie
 npm ci
 npm run build
 orca plugin validate .
 orca plugin dev load .
-orca plugin open local.boop --panel boop
+orca plugin open alifadwitiyap.boop --panel boop
 ```
+
+On Linux, Boop resolves the Orca IDE CLI independently of the GNOME screen reader and uses the actual Orca data directory. On Windows it supports native provider executables and the npm-installed Codex/Claude launchers. Linux background scheduling requires a working `cron` service and Windows scheduling uses Task Scheduler. Install Node.js if you enable background scheduling from the Electron desktop app.
 
 ## Commands
 

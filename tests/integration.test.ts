@@ -11,6 +11,7 @@ import {
   buildCronLine,
   buildLaunchdPlist,
   buildWindowsTaskArgs,
+  isOsScheduleEnabled,
   syncOsSchedule,
   updateCrontab,
 } from "../src/core/os-scheduler";
@@ -26,6 +27,7 @@ import { codex } from "../src/providers/codex";
 import {
   buildProviderSnapshots,
   getOrcaDataRoot,
+  isSafeAccountId,
   lookupFallbackWindow,
   mergeQuotaReadings,
   parseAccountListJson,
@@ -120,6 +122,23 @@ test("Linux uses the actual Orca data directory and honors host overrides", () =
     getOrcaDataRoot("linux", { ORCA_USER_DATA_PATH: "/custom/orca" }, "/home/user"),
     "/custom/orca",
   );
+});
+
+test("Managed account IDs cannot escape Windows or Linux profile directories", () => {
+  for (const invalid of [
+    "..",
+    "../a",
+    "a/b",
+    "a\\b",
+    "a:stream",
+    "a|b",
+    "CON",
+    "NUL.txt",
+    "trailing.",
+    "trailing ",
+  ])
+    assert.equal(isSafeAccountId(invalid), false);
+  assert.equal(isSafeAccountId("65f5e246-7636-4c49-a0ba-70540e04a3a2"), true);
 });
 
 test("Orca native per-account readings are scoped to the correct account", () => {
@@ -591,6 +610,64 @@ test("OS schedule uses quoted paths, removes only its entry and never overwrites
   });
   assert.equal(result.ok, false);
   assert.deepEqual(calls, ["-l"]);
+});
+
+test("Linux cron uses a short launcher even with a long desktop PATH", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop-cron-"));
+  const previous = process.env.PATH;
+  process.env.PATH = Array(200).fill("/directory with spaces").join(":");
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  let crontab = "0 0 * * * existing\n";
+  const options = {
+    enabled: true,
+    nodePath: process.execPath,
+    scriptPath: join(dir, "cli.mjs"),
+    logPath: join(dir, "log"),
+    intervalMinutes: 10,
+  };
+  const deps = {
+    platform: "linux" as const,
+    async run(_file: string, args: string[], options?: { input?: string }) {
+      if (args[0] === "-l") return crontab;
+      crontab = options?.input ?? "";
+      return "";
+    },
+  };
+  assert.equal((await syncOsSchedule(options, deps)).ok, true);
+  assert.ok(crontab.length < 1000);
+  assert.match(crontab, /cron-launch\.sh/);
+  assert.ok((await readFile(join(dir, "cron-launch.sh"), "utf8")).includes(process.env.PATH));
+  assert.equal(await isOsScheduleEnabled(deps), true);
+  assert.equal((await syncOsSchedule({ ...options, enabled: false }, deps)).ok, true);
+  assert.equal(crontab, "0 0 * * * existing\n");
+  await assert.rejects(readFile(join(dir, "cron-launch.sh")));
+});
+
+test("Windows runner creates and removes a native Task Scheduler job", {
+  skip: process.platform !== "win32" || process.env.GITHUB_ACTIONS !== "true",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop schedule space-"));
+  const options = {
+    enabled: true,
+    nodePath: process.execPath,
+    scriptPath: join(dir, "noop.mjs"),
+    intervalMinutes: 60,
+  };
+  await writeFile(options.scriptPath, "// no-op test job");
+  t.after(async () => {
+    await syncOsSchedule({ ...options, enabled: false });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const created = await syncOsSchedule(options);
+  assert.equal(created.ok, true, created.error);
+  assert.equal(await isOsScheduleEnabled(), true);
+  const removed = await syncOsSchedule({ ...options, enabled: false });
+  assert.equal(removed.ok, true, removed.error);
+  assert.equal(await isOsScheduleEnabled(), false);
 });
 
 test("worker RPC persists view and metadata, blocks duplicate boops, and refreshes after switch", async (t) => {

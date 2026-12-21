@@ -655,8 +655,11 @@ function clampInterval(minutes) {
   }
   return minutes;
 }
+function shellQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
 function posixQuote(value) {
-  return `'${value.replaceAll("'", "'\\''").replaceAll("%", "\\%")}'`;
+  return shellQuote(value).replaceAll("%", "\\%");
 }
 function xmlEscape(value) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
@@ -666,9 +669,7 @@ function buildCronLine(options) {
   assertSafePath(options.nodePath, "node");
   assertSafePath(options.scriptPath, "script");
   assertSafePath(options.logPath, "log");
-  const prefix = options.environmentPath ? `PATH=${posixQuote(options.environmentPath)} ` : "";
-  if (options.environmentPath) assertSafePath(options.environmentPath, "PATH");
-  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${prefix}${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
+  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
 }
 function updateCrontab(existing, cronLine) {
   const kept = existing.split(/\r?\n/).filter((line) => line.length > 0 && !line.trimEnd().endsWith(CRON_MARKER));
@@ -807,15 +808,53 @@ async function syncOsSchedule(options, deps = {}) {
     } catch (error) {
       if (!/no crontab for /i.test(String(error))) throw error;
     }
-    const line = options.enabled ? buildCronLine({
-      intervalMinutes: options.intervalMinutes,
-      nodePath,
-      scriptPath: options.scriptPath,
-      logPath,
-      environmentPath: process.env.PATH
-    }) : null;
+    const launcher = path.join(path.dirname(logPath), "cron-launch.sh");
+    let line = null;
+    if (options.enabled) {
+      for (const [label, value] of Object.entries({
+        node: nodePath,
+        script: options.scriptPath,
+        log: logPath
+      }))
+        assertSafePath(value, label);
+      const environment = [
+        "PATH",
+        "ORCA_USER_DATA_PATH",
+        "ORCA_BOOP_STATE_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME"
+      ].flatMap((name) => {
+        const value = process.env[name];
+        if (!value) return [];
+        assertSafePath(value, name);
+        return [`export ${name}=${shellQuote(value)}`];
+      });
+      await ensureDir(path.dirname(launcher));
+      await writeText(
+        launcher,
+        [
+          "#!/bin/sh",
+          ...environment,
+          `exec ${shellQuote(nodePath)} ${shellQuote(options.scriptPath)}`,
+          ""
+        ].join("\n")
+      );
+      line = buildCronLine({
+        intervalMinutes: options.intervalMinutes,
+        nodePath: "/bin/sh",
+        scriptPath: launcher,
+        logPath
+      });
+    }
     const updated = updateCrontab(existing, line);
     await run("crontab", ["-"], { input: updated });
+    if (!options.enabled) {
+      try {
+        await removeFile(launcher);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -837,7 +876,7 @@ async function isOsScheduleEnabled(deps = {}) {
       return text.includes(LAUNCHD_LABEL);
     }
     const crontab = await run("crontab", ["-l"]);
-    return crontab.includes(CRON_MARKER);
+    return crontab.split(/\r?\n/).some((line) => line.trimEnd().endsWith(CRON_MARKER));
   } catch {
     return false;
   }
@@ -867,7 +906,7 @@ var orca_plugin_default = {
   id: "boop",
   publisher: "alifadwitiyap",
   name: "Orca Boop",
-  version: "1.4.1",
+  version: "1.4.2",
   description: "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
   license: "MIT",
   icon: "asset/icon.png",
@@ -1421,7 +1460,9 @@ function getOrcaDataRoot(platform = process.platform, env = process.env, homeDir
 function isSafeAccountId(accountId) {
   if (!accountId || accountId.length > 200) return false;
   if (accountId.startsWith("-")) return false;
-  if (accountId.includes("\0") || accountId.includes("/") || accountId.includes("\\")) return false;
+  if (/[<>:"/\\|?*]/.test(accountId) || /[. ]$/.test(accountId) || [...accountId].some((character) => character.charCodeAt(0) < 32))
+    return false;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(accountId)) return false;
   if (accountId === "." || accountId === ".." || accountId.includes("..")) return false;
   return true;
 }
@@ -2052,6 +2093,7 @@ async function runCli(command, args, options = {}) {
         } : { ok: true, stdout }
       )
     );
+    child.stdin?.on("error", () => void 0);
     child.stdin?.end();
   });
 }
@@ -2139,9 +2181,13 @@ async function selectOrcaAccount(agentId, accountId, timeoutMs = DEFAULT_CLI_TIM
 function createAdapter(id, displayName, command, args, profileEnv, buildModelPools) {
   let catalog = [];
   let loading;
+  let catalogReadAt = 0;
   function listAvailableModels() {
+    if (Date.now() - catalogReadAt < (catalog.length ? 5 : 1) * 6e4)
+      return Promise.resolve(catalog.map((model) => model.id));
     loading ??= fetchOrcaModelCatalog(id).then((models) => {
       if (models.length) catalog = models;
+      catalogReadAt = Date.now();
       return catalog.map((model) => model.id);
     }).finally(() => {
       loading = void 0;
@@ -3366,9 +3412,10 @@ async function activate(orca, detectActive = detectProviderActive) {
     }
   }
   const pendingActions = /* @__PURE__ */ new Map();
-  async function panelOperation(key, operation) {
-    const existing = pendingActions.get(key);
-    if (existing) return panelState();
+  let operationSequence = 0;
+  async function panelOperation(key, operation, deduplicate = true) {
+    const token = deduplicate ? key : `${key}:${++operationSequence}`;
+    if (pendingActions.has(token)) return panelState();
     let deferred = false;
     let timer;
     const running = Promise.resolve().then(operation).catch(async (error) => {
@@ -3378,10 +3425,10 @@ async function activate(orca, detectActive = detectProviderActive) {
       await notify("Orca Boop", message, "error");
       return panelState();
     }).finally(() => {
-      pendingActions.delete(key);
+      pendingActions.delete(token);
       if (!disposed) emit();
     });
-    pendingActions.set(key, running);
+    pendingActions.set(token, key);
     try {
       return await Promise.race([
         running.then(() => panelState()),
@@ -3405,7 +3452,7 @@ async function activate(orca, detectActive = detectProviderActive) {
       accountLoadError,
       ...quotaDeadline === void 0 ? {} : { nextQuotaRefreshAt: quotaDeadline },
       ...quotaBatch ? { quotaRefreshing: true } : {},
-      ...pendingActions.size ? { pendingAction: pendingActions.keys().next().value } : {},
+      ...pendingActions.size ? { pendingAction: pendingActions.values().next().value } : {},
       settings,
       uiViewState: persisted.uiViewState,
       activity: persisted.activity,
@@ -3805,37 +3852,45 @@ async function activate(orca, detectActive = detectProviderActive) {
         case "switch":
           return panelOperation(`switch:${action.key}`, () => switchOne(action.key));
         case "meta": {
-          return transaction(async () => {
-            if (!accounts.some((a) => accountKey(a) === action.key))
-              throw new Error("Unknown account");
-            const prev = persisted.meta[action.key] ?? {
-              isShared: false,
-              excludedFromAutoBoop: false
-            };
-            persisted.meta[action.key] = {
-              isShared: typeof action.patch.isShared === "boolean" ? action.patch.isShared : prev.isShared,
-              excludedFromAutoBoop: typeof action.patch.excludedFromAutoBoop === "boolean" ? action.patch.excludedFromAutoBoop : prev.excludedFromAutoBoop,
-              ...typeof action.patch.customNote === "string" ? { customNote: action.patch.customNote } : prev.customNote !== void 0 ? { customNote: prev.customNote } : {}
-            };
-            accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
-            updateSchedule();
-            await persist();
-            emit();
-            return panelState();
-          });
+          return panelOperation(
+            `meta:${action.key}`,
+            () => transaction(async () => {
+              if (!accounts.some((a) => accountKey(a) === action.key))
+                throw new Error("Unknown account");
+              const prev = persisted.meta[action.key] ?? {
+                isShared: false,
+                excludedFromAutoBoop: false
+              };
+              persisted.meta[action.key] = {
+                isShared: typeof action.patch.isShared === "boolean" ? action.patch.isShared : prev.isShared,
+                excludedFromAutoBoop: typeof action.patch.excludedFromAutoBoop === "boolean" ? action.patch.excludedFromAutoBoop : prev.excludedFromAutoBoop,
+                ...typeof action.patch.customNote === "string" ? { customNote: action.patch.customNote } : prev.customNote !== void 0 ? { customNote: prev.customNote } : {}
+              };
+              accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
+              updateSchedule();
+              await persist();
+              emit();
+              return panelState();
+            }),
+            false
+          );
         }
         case "settings":
-          return applySettingsPatch(action.patch);
+          return panelOperation("settings", () => applySettingsPatch(action.patch), false);
         case "view": {
-          return transaction(async () => {
-            persisted.uiViewState = sanitizeViewState(action.view);
-            await persist();
-            emit();
-            return panelState();
-          });
+          return panelOperation(
+            "view",
+            () => transaction(async () => {
+              persisted.uiViewState = sanitizeViewState(action.view);
+              await persist();
+              emit();
+              return panelState();
+            }),
+            false
+          );
         }
         case "schedule":
-          return panelOperation("schedule", () => schedule(action.enabled, action.wake));
+          return panelOperation("schedule", () => schedule(action.enabled, action.wake), false);
         default:
           throw new Error("Unknown action");
       }

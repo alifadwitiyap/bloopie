@@ -399,6 +399,7 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
             : { ok: true, stdout },
         ),
     );
+    child.stdin?.on("error", () => undefined);
     child.stdin?.end();
   });
 }
@@ -516,10 +517,14 @@ export function createAdapter(
 ): ProviderAdapter {
   let catalog: CatalogModel[] = [];
   let loading: Promise<string[]> | undefined;
+  let catalogReadAt = 0;
   function listAvailableModels() {
+    if (Date.now() - catalogReadAt < (catalog.length ? 5 : 1) * 60_000)
+      return Promise.resolve(catalog.map((model) => model.id));
     loading ??= fetchOrcaModelCatalog(id)
       .then((models) => {
         if (models.length) catalog = models;
+        catalogReadAt = Date.now();
         return catalog.map((model) => model.id);
       })
       .finally(() => {

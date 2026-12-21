@@ -200,15 +200,17 @@ export default async function activate(
     }
   }
 
-  const pendingActions = new Map<string, Promise<PanelState>>();
+  const pendingActions = new Map<string, string>();
+  let operationSequence = 0;
   // The host limits panel requests to 30 seconds. Long commands continue once accepted,
   // and publish their final state rather than inviting a duplicate action after timeout.
   async function panelOperation(
     key: string,
     operation: () => Promise<PanelState>,
+    deduplicate = true,
   ): Promise<PanelState> {
-    const existing = pendingActions.get(key);
-    if (existing) return panelState();
+    const token = deduplicate ? key : `${key}:${++operationSequence}`;
+    if (pendingActions.has(token)) return panelState();
     let deferred = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const running = Promise.resolve()
@@ -221,10 +223,10 @@ export default async function activate(
         return panelState();
       })
       .finally(() => {
-        pendingActions.delete(key);
+        pendingActions.delete(token);
         if (!disposed) emit();
       });
-    pendingActions.set(key, running);
+    pendingActions.set(token, key);
     try {
       return await Promise.race([
         running.then(() => panelState()),
@@ -249,7 +251,7 @@ export default async function activate(
       accountLoadError,
       ...(quotaDeadline === undefined ? {} : { nextQuotaRefreshAt: quotaDeadline }),
       ...(quotaBatch ? { quotaRefreshing: true } : {}),
-      ...(pendingActions.size ? { pendingAction: pendingActions.keys().next().value } : {}),
+      ...(pendingActions.size ? { pendingAction: pendingActions.values().next().value } : {}),
       settings,
       uiViewState: persisted.uiViewState,
       activity: persisted.activity,
@@ -732,45 +734,57 @@ export default async function activate(
         case "switch":
           return panelOperation(`switch:${action.key}`, () => switchOne(action.key));
         case "meta": {
-          return transaction(async () => {
-            if (!accounts.some((a) => accountKey(a) === action.key))
-              throw new Error("Unknown account");
-            const prev = persisted.meta[action.key] ?? {
-              isShared: false,
-              excludedFromAutoBoop: false,
-            };
-            persisted.meta[action.key] = {
-              isShared:
-                typeof action.patch.isShared === "boolean" ? action.patch.isShared : prev.isShared,
-              excludedFromAutoBoop:
-                typeof action.patch.excludedFromAutoBoop === "boolean"
-                  ? action.patch.excludedFromAutoBoop
-                  : prev.excludedFromAutoBoop,
-              ...(typeof action.patch.customNote === "string"
-                ? { customNote: action.patch.customNote }
-                : prev.customNote !== undefined
-                  ? { customNote: prev.customNote }
-                  : {}),
-            };
-            accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
-            updateSchedule();
-            await persist();
-            emit();
-            return panelState();
-          });
+          return panelOperation(
+            `meta:${action.key}`,
+            () =>
+              transaction(async () => {
+                if (!accounts.some((a) => accountKey(a) === action.key))
+                  throw new Error("Unknown account");
+                const prev = persisted.meta[action.key] ?? {
+                  isShared: false,
+                  excludedFromAutoBoop: false,
+                };
+                persisted.meta[action.key] = {
+                  isShared:
+                    typeof action.patch.isShared === "boolean"
+                      ? action.patch.isShared
+                      : prev.isShared,
+                  excludedFromAutoBoop:
+                    typeof action.patch.excludedFromAutoBoop === "boolean"
+                      ? action.patch.excludedFromAutoBoop
+                      : prev.excludedFromAutoBoop,
+                  ...(typeof action.patch.customNote === "string"
+                    ? { customNote: action.patch.customNote }
+                    : prev.customNote !== undefined
+                      ? { customNote: prev.customNote }
+                      : {}),
+                };
+                accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
+                updateSchedule();
+                await persist();
+                emit();
+                return panelState();
+              }),
+            false,
+          );
         }
         case "settings":
-          return applySettingsPatch(action.patch);
+          return panelOperation("settings", () => applySettingsPatch(action.patch), false);
         case "view": {
-          return transaction(async () => {
-            persisted.uiViewState = sanitizeViewState(action.view);
-            await persist();
-            emit();
-            return panelState();
-          });
+          return panelOperation(
+            "view",
+            () =>
+              transaction(async () => {
+                persisted.uiViewState = sanitizeViewState(action.view);
+                await persist();
+                emit();
+                return panelState();
+              }),
+            false,
+          );
         }
         case "schedule":
-          return panelOperation("schedule", () => schedule(action.enabled, action.wake));
+          return panelOperation("schedule", () => schedule(action.enabled, action.wake), false);
         default:
           throw new Error("Unknown action");
       }

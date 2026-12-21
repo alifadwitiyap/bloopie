@@ -304,6 +304,11 @@ export function App() {
     if (document.visibilityState !== "hidden") setNow(Date.now());
     accountsRef.current = next.accounts;
     quotaDeadlineRef.current = next.nextQuotaRefreshAt;
+    if (
+      viewPendingRef.current &&
+      JSON.stringify(next.uiViewState) === JSON.stringify(viewPendingRef.current)
+    )
+      viewPendingRef.current = null;
     if (syncView || (!hydratedRef.current && next.uiViewState) || !viewPendingRef.current) {
       if (next.uiViewState) {
         setView(sanitizeView(next.uiViewState));
@@ -515,8 +520,12 @@ export function App() {
       }
       void plugin
         .request("boop.action", { type: "view", view: nextView })
-        .then(() => {
-          if (viewPendingRef.current === nextView) viewPendingRef.current = null;
+        .then((next) => {
+          if (
+            viewPendingRef.current === nextView &&
+            JSON.stringify(next.uiViewState) === JSON.stringify(nextView)
+          )
+            viewPendingRef.current = null;
         })
         .catch((error) => {
           if (viewPendingRef.current === nextView) {

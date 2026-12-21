@@ -149,7 +149,13 @@ export function getOrcaDataRoot(
 export function isSafeAccountId(accountId: string): boolean {
   if (!accountId || accountId.length > 200) return false;
   if (accountId.startsWith("-")) return false;
-  if (accountId.includes("\0") || accountId.includes("/") || accountId.includes("\\")) return false;
+  if (
+    /[<>:"/\\|?*]/.test(accountId) ||
+    /[. ]$/.test(accountId) ||
+    [...accountId].some((character) => character.charCodeAt(0) < 32)
+  )
+    return false;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(accountId)) return false;
   if (accountId === "." || accountId === ".." || accountId.includes("..")) return false;
   return true;
 }

@@ -235,7 +235,7 @@ var orca_plugin_default = {
   id: "boop",
   publisher: "alifadwitiyap",
   name: "Orca Boop",
-  version: "1.4.1",
+  version: "1.4.2",
   description: "Auto-prime idle 5-hour AI usage timers, factor weekly limits, explore quotas by provider or model, and switch accounts natively in Orca.",
   license: "MIT",
   icon: "asset/icon.png",
@@ -795,7 +795,9 @@ function getOrcaDataRoot(platform = process.platform, env = process.env, homeDir
 function isSafeAccountId(accountId) {
   if (!accountId || accountId.length > 200) return false;
   if (accountId.startsWith("-")) return false;
-  if (accountId.includes("\0") || accountId.includes("/") || accountId.includes("\\")) return false;
+  if (/[<>:"/\\|?*]/.test(accountId) || /[. ]$/.test(accountId) || [...accountId].some((character) => character.charCodeAt(0) < 32))
+    return false;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(accountId)) return false;
   if (accountId === "." || accountId === ".." || accountId.includes("..")) return false;
   return true;
 }
@@ -1428,6 +1430,7 @@ async function runCli(command, args, options = {}) {
         } : { ok: true, stdout }
       )
     );
+    child.stdin?.on("error", () => void 0);
     child.stdin?.end();
   });
 }
@@ -1515,9 +1518,13 @@ async function selectOrcaAccount(agentId, accountId, timeoutMs = DEFAULT_CLI_TIM
 function createAdapter(id, displayName, command, args, profileEnv, buildModelPools) {
   let catalog = [];
   let loading;
+  let catalogReadAt = 0;
   function listAvailableModels() {
+    if (Date.now() - catalogReadAt < (catalog.length ? 5 : 1) * 6e4)
+      return Promise.resolve(catalog.map((model) => model.id));
     loading ??= fetchOrcaModelCatalog(id).then((models) => {
       if (models.length) catalog = models;
+      catalogReadAt = Date.now();
       return catalog.map((model) => model.id);
     }).finally(() => {
       loading = void 0;

@@ -89,8 +89,12 @@ function clampInterval(minutes: number): number {
   return minutes;
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 function posixQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''").replaceAll("%", "\\%")}'`;
+  return shellQuote(value).replaceAll("%", "\\%");
 }
 
 function xmlEscape(value: string): string {
@@ -107,15 +111,12 @@ export function buildCronLine(options: {
   nodePath: string;
   scriptPath: string;
   logPath: string;
-  environmentPath?: string;
 }): string {
   const interval = clampInterval(options.intervalMinutes);
   assertSafePath(options.nodePath, "node");
   assertSafePath(options.scriptPath, "script");
   assertSafePath(options.logPath, "log");
-  const prefix = options.environmentPath ? `PATH=${posixQuote(options.environmentPath)} ` : "";
-  if (options.environmentPath) assertSafePath(options.environmentPath, "PATH");
-  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${prefix}${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
+  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
 }
 
 export function updateCrontab(existing: string, cronLine: string | null): string {
@@ -287,17 +288,53 @@ export async function syncOsSchedule(
     } catch (error) {
       if (!/no crontab for /i.test(String(error))) throw error;
     }
-    const line = options.enabled
-      ? buildCronLine({
-          intervalMinutes: options.intervalMinutes,
-          nodePath,
-          scriptPath: options.scriptPath,
-          logPath,
-          environmentPath: process.env.PATH,
-        })
-      : null;
+    const launcher = path.join(path.dirname(logPath), "cron-launch.sh");
+    let line: string | null = null;
+    if (options.enabled) {
+      for (const [label, value] of Object.entries({
+        node: nodePath,
+        script: options.scriptPath,
+        log: logPath,
+      }))
+        assertSafePath(value, label);
+      const environment = [
+        "PATH",
+        "ORCA_USER_DATA_PATH",
+        "ORCA_BOOP_STATE_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+      ].flatMap((name) => {
+        const value = process.env[name];
+        if (!value) return [];
+        assertSafePath(value, name);
+        return [`export ${name}=${shellQuote(value)}`];
+      });
+      await ensureDir(path.dirname(launcher));
+      await writeText(
+        launcher,
+        [
+          "#!/bin/sh",
+          ...environment,
+          `exec ${shellQuote(nodePath)} ${shellQuote(options.scriptPath)}`,
+          "",
+        ].join("\n"),
+      );
+      line = buildCronLine({
+        intervalMinutes: options.intervalMinutes,
+        nodePath: "/bin/sh",
+        scriptPath: launcher,
+        logPath,
+      });
+    }
     const updated = updateCrontab(existing, line);
     await run("crontab", ["-"], { input: updated });
+    if (!options.enabled) {
+      try {
+        await removeFile(launcher);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -321,7 +358,7 @@ export async function isOsScheduleEnabled(deps: OsSchedulerDeps = {}): Promise<b
       return text.includes(LAUNCHD_LABEL);
     }
     const crontab = await run("crontab", ["-l"]);
-    return crontab.includes(CRON_MARKER);
+    return crontab.split(/\r?\n/).some((line) => line.trimEnd().endsWith(CRON_MARKER));
   } catch {
     return false;
   }
