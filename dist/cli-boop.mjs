@@ -734,7 +734,7 @@ async function withDiskLock(stateDir, fn, options = {}) {
 
 // src/providers/orca-cli.ts
 import { execFile } from "node:child_process";
-import { constants, existsSync, statSync } from "node:fs";
+import { constants, realpathSync, statSync } from "node:fs";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import os2 from "node:os";
 import path3 from "node:path";
@@ -1152,13 +1152,14 @@ function verifyProfileDir(dir, allowedBaseDir) {
   if (!path3.isAbsolute(dir)) return null;
   if (isVaultPath(dir)) return null;
   const resolved = path3.resolve(dir);
-  if (allowedBaseDir) {
-    const resolvedBase = path3.resolve(allowedBaseDir);
-    const relative = path3.relative(resolvedBase, resolved);
-    if (!relative || relative.startsWith("..") || path3.isAbsolute(relative)) return null;
-  }
   try {
-    return existsSync(resolved) && statSync(resolved).isDirectory() ? resolved : null;
+    const real = realpathSync(resolved);
+    if (isVaultPath(real) || !statSync(real).isDirectory()) return null;
+    if (allowedBaseDir) {
+      const relative = path3.relative(realpathSync(allowedBaseDir), real);
+      if (!relative || relative.startsWith("..") || path3.isAbsolute(relative)) return null;
+    }
+    return real;
   } catch {
     return null;
   }
@@ -1383,16 +1384,34 @@ async function resolveOrcaExecutable() {
   }
   return await resolveExecutable("orca-ide") ?? await resolveExecutable("orca");
 }
+async function resolveCliInvocation(command) {
+  const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
+  if (executable) return { executable, prefix: [] };
+  if (process.platform !== "win32") return null;
+  const packageEntry = command === "codex" ? ["@openai", "codex", "bin", "codex.js"] : command === "claude" ? ["@anthropic-ai", "claude-code", "cli.js"] : null;
+  if (!packageEntry) return null;
+  const node = await resolveExecutable("node");
+  if (!node) return null;
+  for (const directory of (process.env.PATH ?? "").split(path3.delimiter).filter(Boolean)) {
+    const entry = path3.join(directory, "node_modules", ...packageEntry);
+    try {
+      if (statSync(entry).isFile()) return { executable: node, prefix: [entry] };
+    } catch {
+    }
+  }
+  return null;
+}
 async function isCommandInstalled(command) {
-  return await resolveExecutable(command) !== null;
+  return await resolveCliInvocation(command) !== null;
 }
 async function runCli(command, args, options = {}) {
-  const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
-  if (!executable) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
+  const invocation = await resolveCliInvocation(command);
+  if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
+  const { executable, prefix } = invocation;
   return new Promise((resolve) => {
     const child = execFile(
       executable,
-      args,
+      [...prefix, ...args],
       {
         ...options,
         timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
@@ -1552,15 +1571,28 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
         const dir = verifyProfileDir(account.profileDir);
         if (!dir)
           return { ...base, status: "skipped", reason: "no_verified_profile", durationMs: 0 };
-        env[profileEnv] = dir;
-        for (const name of [
+        const authKeys = /* @__PURE__ */ new Set([
           "OPENAI_API_KEY",
           "CODEX_API_KEY",
+          "OPENAI_BASE_URL",
+          "OPENAI_API_BASE",
+          "OPENAI_ORG_ID",
+          "OPENAI_ORGANIZATION",
+          "OPENAI_PROJECT_ID",
+          "OPENAI_PROJECT",
+          "CODEX_AUTH_TOKEN",
+          "CHATGPT_ACCESS_TOKEN",
+          "AZURE_OPENAI_API_KEY",
           "ANTHROPIC_API_KEY",
           "ANTHROPIC_AUTH_TOKEN",
-          "CLAUDE_CODE_OAUTH_TOKEN"
-        ])
-          delete env[name];
+          "CLAUDE_CODE_OAUTH_TOKEN",
+          "ANTHROPIC_BASE_URL"
+        ]);
+        for (const name of Object.keys(env)) {
+          const normalized = process.platform === "win32" ? name.toUpperCase() : name;
+          if (authKeys.has(normalized) || normalized === profileEnv) delete env[name];
+        }
+        env[profileEnv] = dir;
       } else {
         const { data } = await fetchOrcaAccountList({ forceRefresh: true });
         if (!account.isActiveInOrca || data?.providers[id]?.activeAccountId !== account.accountId)

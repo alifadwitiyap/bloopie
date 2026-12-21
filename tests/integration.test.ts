@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import type { OrcaWorkerApi } from "orca/worker";
 import { explore } from "../src/core/explore";
@@ -32,6 +32,7 @@ import {
   parseUsageReadingsJson,
   type RawAccountListResult,
   readAntigravitySnapshots,
+  runCli,
   saveQuotaProbe,
 } from "../src/providers/orca-accounts";
 import { type Action, defaultView, type PanelState } from "../src/shared/protocol";
@@ -78,6 +79,36 @@ test("Orca scalar settings and provider maps round trip and reject malformed val
     { providerCustomArgs: { claude: "--args" } },
   ])
     assert.throws(() => parseSettings(raw));
+});
+
+test("CLI invocation preserves special characters without a shell", async () => {
+  const value = 'space & % ! " ^ $ (hello)';
+  const result = await runCli(process.execPath, [
+    "-e",
+    "process.stdout.write(process.argv[1])",
+    value,
+  ]);
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, value);
+});
+
+test("Windows npm provider launchers run their JS entry through Node", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "boop npm space-"));
+  const entry = join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
+  await mkdir(dirname(entry), { recursive: true });
+  await writeFile(entry, "process.stdout.write(process.argv[2]);");
+  const previousPath = process.env.PATH;
+  process.env.PATH = [dir, dirname(process.execPath)].join(delimiter);
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const result = await runCli("codex", ["hello & %PATH% !"]);
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, "hello & %PATH% !");
 });
 
 test("Linux uses the actual Orca data directory and honors host overrides", () => {
@@ -609,27 +640,30 @@ test("worker RPC persists view and metadata, blocks duplicate boops, and refresh
   const writes: Record<string, unknown> = {};
   const noop = () => ({ dispose() {} });
   await withDiskLock(dir, async () => {
-    await activate({
-      host: { call: async () => ({}) },
-      events: { on: noop },
-      commands: { register: noop },
-      storage: { get: async () => undefined, set: async () => {} },
-      settings: {
-        set: async (k: string, v: unknown) => {
-          writes[k] = v;
+    await activate(
+      {
+        host: { call: async () => ({}) },
+        events: { on: noop },
+        commands: { register: noop },
+        storage: { get: async () => undefined, set: async () => {} },
+        settings: {
+          set: async (k: string, v: unknown) => {
+            writes[k] = v;
+          },
+          get: async () => ({ autoBoopEnabled: false }),
+          onDidChange: noop,
         },
-        get: async () => ({ autoBoopEnabled: false }),
-        onDidChange: noop,
-      },
-      panels: {
-        handle(_: string, fn: typeof request) {
-          request = fn;
-          return noop();
+        panels: {
+          handle(_: string, fn: typeof request) {
+            request = fn;
+            return noop();
+          },
+          post: noop,
         },
-        post: noop,
-      },
-      log: noop,
-    } as unknown as OrcaWorkerApi);
+        log: noop,
+      } as unknown as OrcaWorkerApi,
+      async () => false,
+    );
     assert.equal((await request({ type: "state" })).accounts.length, 1);
     failFetch = true;
     const degraded = await request({ type: "refresh" });

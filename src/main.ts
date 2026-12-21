@@ -121,7 +121,10 @@ export function formatStatusBar(
   };
 }
 
-export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+export default async function activate(
+  orca: OrcaWorkerApi,
+  detectActive = detectProviderActive,
+): Promise<void> {
   const stateDir = getStateDir();
   const serialize = createSerializer();
   const disposables: Disposable[] = [];
@@ -450,7 +453,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const selection = selectForAutoSwitch(accounts, provider, settings, now, (keys) =>
         startQuotaRefresh(undefined, keys),
       );
-      const providerActive = await detectProviderActive(provider);
+      const providerActive = await detectActive(provider);
       const decision = evaluateAutoSwitch(
         { provider, accounts, settings, now, providerActive },
         selection,
@@ -493,6 +496,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       force,
       log: logEvent,
       automatic,
+      providerActive:
+        adapter.supportsIsolatedProfile() && target.profileDir
+          ? await detectActive(target.provider)
+          : undefined,
     });
   }
 
@@ -793,20 +800,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return "Orca Boop: OS scheduler synced";
     }),
     orca.commands.register("boop.open", async () => {
-      const installed = path
-        .dirname(fileURLToPath(import.meta.url))
-        .split(path.sep)
-        .includes("alifadwitiyap.boop");
       const result = await runCli(
         "orca",
-        [
-          "plugin",
-          "open",
-          installed ? "alifadwitiyap.boop" : "local.boop",
-          "--panel",
-          "boop",
-          "--json",
-        ],
+        ["plugin", "open", "alifadwitiyap.boop", "--panel", "boop", "--json"],
         { timeoutMs: 10_000 },
       );
       if (!result.ok) throw new Error(result.error);

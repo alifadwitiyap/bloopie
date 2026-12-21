@@ -845,7 +845,7 @@ async function isOsScheduleEnabled(deps = {}) {
 
 // src/providers/orca-cli.ts
 import { execFile as execFile2 } from "node:child_process";
-import { constants, existsSync, statSync } from "node:fs";
+import { constants, realpathSync, statSync } from "node:fs";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import os2 from "node:os";
 import path4 from "node:path";
@@ -1776,13 +1776,14 @@ function verifyProfileDir(dir, allowedBaseDir) {
   if (!path4.isAbsolute(dir)) return null;
   if (isVaultPath(dir)) return null;
   const resolved = path4.resolve(dir);
-  if (allowedBaseDir) {
-    const resolvedBase = path4.resolve(allowedBaseDir);
-    const relative = path4.relative(resolvedBase, resolved);
-    if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) return null;
-  }
   try {
-    return existsSync(resolved) && statSync(resolved).isDirectory() ? resolved : null;
+    const real = realpathSync(resolved);
+    if (isVaultPath(real) || !statSync(real).isDirectory()) return null;
+    if (allowedBaseDir) {
+      const relative = path4.relative(realpathSync(allowedBaseDir), real);
+      if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) return null;
+    }
+    return real;
   } catch {
     return null;
   }
@@ -2007,16 +2008,34 @@ async function resolveOrcaExecutable() {
   }
   return await resolveExecutable("orca-ide") ?? await resolveExecutable("orca");
 }
+async function resolveCliInvocation(command) {
+  const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
+  if (executable) return { executable, prefix: [] };
+  if (process.platform !== "win32") return null;
+  const packageEntry = command === "codex" ? ["@openai", "codex", "bin", "codex.js"] : command === "claude" ? ["@anthropic-ai", "claude-code", "cli.js"] : null;
+  if (!packageEntry) return null;
+  const node = await resolveExecutable("node");
+  if (!node) return null;
+  for (const directory of (process.env.PATH ?? "").split(path4.delimiter).filter(Boolean)) {
+    const entry = path4.join(directory, "node_modules", ...packageEntry);
+    try {
+      if (statSync(entry).isFile()) return { executable: node, prefix: [entry] };
+    } catch {
+    }
+  }
+  return null;
+}
 async function isCommandInstalled(command) {
-  return await resolveExecutable(command) !== null;
+  return await resolveCliInvocation(command) !== null;
 }
 async function runCli(command, args, options = {}) {
-  const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
-  if (!executable) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
+  const invocation = await resolveCliInvocation(command);
+  if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
+  const { executable, prefix } = invocation;
   return new Promise((resolve) => {
     const child = execFile2(
       executable,
-      args,
+      [...prefix, ...args],
       {
         ...options,
         timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
@@ -2176,15 +2195,28 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
         const dir = verifyProfileDir(account.profileDir);
         if (!dir)
           return { ...base, status: "skipped", reason: "no_verified_profile", durationMs: 0 };
-        env[profileEnv] = dir;
-        for (const name of [
+        const authKeys = /* @__PURE__ */ new Set([
           "OPENAI_API_KEY",
           "CODEX_API_KEY",
+          "OPENAI_BASE_URL",
+          "OPENAI_API_BASE",
+          "OPENAI_ORG_ID",
+          "OPENAI_ORGANIZATION",
+          "OPENAI_PROJECT_ID",
+          "OPENAI_PROJECT",
+          "CODEX_AUTH_TOKEN",
+          "CHATGPT_ACCESS_TOKEN",
+          "AZURE_OPENAI_API_KEY",
           "ANTHROPIC_API_KEY",
           "ANTHROPIC_AUTH_TOKEN",
-          "CLAUDE_CODE_OAUTH_TOKEN"
-        ])
-          delete env[name];
+          "CLAUDE_CODE_OAUTH_TOKEN",
+          "ANTHROPIC_BASE_URL"
+        ]);
+        for (const name of Object.keys(env)) {
+          const normalized = process.platform === "win32" ? name.toUpperCase() : name;
+          if (authKeys.has(normalized) || normalized === profileEnv) delete env[name];
+        }
+        env[profileEnv] = dir;
       } else {
         const { data } = await fetchOrcaAccountList({ forceRefresh: true });
         if (!account.isActiveInOrca || data?.providers[id]?.activeAccountId !== account.accountId)
@@ -2854,7 +2886,7 @@ var claude = createAdapter(
 
 // src/providers/codex-quota.ts
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { realpathSync as realpathSync2 } from "node:fs";
 import os3 from "node:os";
 import path5 from "node:path";
 var DEFAULT_CODEX_QUOTA_TIMEOUT_MS = 1e4;
@@ -2894,7 +2926,7 @@ function isSamePath(a, b, platform = process.platform) {
 }
 function tryRealpath(targetPath) {
   try {
-    return realpathSync(targetPath);
+    return realpathSync2(targetPath);
   } catch {
     return null;
   }
@@ -3024,6 +3056,8 @@ async function readCodexQuota(account, options = {}) {
   const observedAtSeconds = Math.floor((options.nowMs ?? Date.now()) / 1e3);
   const env = buildCodexProbeEnv(profileDir, options.env ?? process.env);
   const command = options.command ?? "codex";
+  const invocation = options.spawnProcess ? { executable: command, prefix: [] } : await resolveCliInvocation(command);
+  if (!invocation) return null;
   const spawnFn = options.spawnProcess ?? spawn;
   try {
     return await withTempCwd(async (cwd) => {
@@ -3075,12 +3109,16 @@ async function readCodexQuota(account, options = {}) {
         };
         const timer = setTimeout(() => finish(null), timeoutMs);
         try {
-          child = spawnFn(command, ["app-server", "--listen", "stdio://"], {
-            cwd,
-            env,
-            stdio: ["pipe", "pipe", "pipe"],
-            windowsHide: true
-          });
+          child = spawnFn(
+            invocation.executable,
+            [...invocation.prefix, "app-server", "--listen", "stdio://"],
+            {
+              cwd,
+              env,
+              stdio: ["pipe", "pipe", "pipe"],
+              windowsHide: true
+            }
+          );
         } catch {
           finish(null);
           return;
@@ -3268,7 +3306,7 @@ function formatStatusBar(accounts, settings, now) {
     tooltip: "All readable accounts are active and optimal"
   };
 }
-async function activate(orca) {
+async function activate(orca, detectActive = detectProviderActive) {
   const stateDir = getStateDir();
   const serialize = createSerializer();
   const disposables = [];
@@ -3536,7 +3574,7 @@ async function activate(orca) {
         now,
         (keys) => startQuotaRefresh(void 0, keys)
       );
-      const providerActive = await detectProviderActive(provider);
+      const providerActive = await detectActive(provider);
       const decision = evaluateAutoSwitch(
         { provider, accounts, settings, now, providerActive },
         selection
@@ -3568,7 +3606,8 @@ async function activate(orca) {
       stateDir,
       force,
       log: logEvent,
-      automatic
+      automatic,
+      providerActive: adapter.supportsIsolatedProfile() && target.profileDir ? await detectActive(target.provider) : void 0
     });
   }
   function transaction(fn) {
@@ -3826,17 +3865,9 @@ async function activate(orca) {
       return "Orca Boop: OS scheduler synced";
     }),
     orca.commands.register("boop.open", async () => {
-      const installed = path6.dirname(fileURLToPath(import.meta.url)).split(path6.sep).includes("alifadwitiyap.boop");
       const result = await runCli(
         "orca",
-        [
-          "plugin",
-          "open",
-          installed ? "alifadwitiyap.boop" : "local.boop",
-          "--panel",
-          "boop",
-          "--json"
-        ],
+        ["plugin", "open", "alifadwitiyap.boop", "--panel", "boop", "--json"],
         { timeoutMs: 1e4 }
       );
       if (!result.ok) throw new Error(result.error);
