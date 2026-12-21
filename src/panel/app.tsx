@@ -264,13 +264,17 @@ export function App() {
   const [view, setView] = useState<ViewState>(defaultView);
   const [loading, setLoading] = useState(true);
   const [now, setNow] = useState(() => Date.now());
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [localBusyAction, setBusyAction] = useState<string | null>(null);
+  const busyAction = localBusyAction ?? panelState.pendingAction ?? null;
   const [doneAction, setDoneAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [freshSince, setFreshSince] = useState(0);
   const [refreshRequested, setRefreshing] = useState(false);
-  const isRefreshing = refreshRequested || panelState.quotaRefreshing === true;
+  const isRefreshing =
+    refreshRequested ||
+    panelState.quotaRefreshing === true ||
+    panelState.pendingAction === "refresh";
   const [isVisible, setIsVisible] = useState(() =>
     typeof document === "undefined" ? true : document.visibilityState !== "hidden",
   );
@@ -323,7 +327,8 @@ export function App() {
         );
         if (!mounted.current) return null;
         applyServerState(next, action.type === "state");
-        if (actionId && document.visibilityState !== "hidden") flashDone(actionId);
+        if (actionId && !next.pendingAction && document.visibilityState !== "hidden")
+          flashDone(actionId);
         return next;
       } catch (err) {
         if (mounted.current) setErrorBanner(errorMessage(err, action.type));

@@ -447,8 +447,7 @@ test("HeroCard shows 5h and Weekly per window for active and distinct King, avoi
   const sameText = textOf(sameTree);
   assert.equal((sameText.match(/5h 42% left/g) ?? []).length, 1);
   assert.equal((sameText.match(/Weekly 78% left/g) ?? []).length, 1);
-  assert.match(sameText, /Same as active/);
-  assert.match(sameText, /riding the Orca King/);
+  assert.match(sameText, /Swimming Now.*Orca King/);
 });
 
 test("HeroCard labels historical weekly quota as Last read, unverified when missing, and keeps independent resets", () => {

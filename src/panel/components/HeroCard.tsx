@@ -89,59 +89,45 @@ function tone(value: number | null | undefined) {
       ? "bg-gold"
       : "bg-brand";
 }
-function Quota({
-  account,
-  now,
-  compact = false,
-}: {
-  account: Ranked;
-  now: number;
-  compact?: boolean;
-}) {
-  const five = account.fiveHourRemainingPercent;
-  const weekly = account.weeklyRemainingPercent;
-  const fiveTimer = resolveFiveHourTimerLabel(account, now, true);
-  const weeklyDisplay = resolveWeeklyDisplay(account, now, true);
-  const row = (label: string, value: number | null, timer?: string) => (
-    <div class="flex items-center gap-[6px] tabular-nums">
-      <span class="w-[24px] shrink-0 text-[11px] text-ink-muted">{label}</span>
-      <span class="h-[5px] min-w-0 flex-1 overflow-hidden rounded-full bg-line">
-        <span
-          class={`block h-full rounded-full ${tone(value)}`}
-          style={{ width: `${Math.max(0, Math.min(100, value ?? 0))}%` }}
-        />
-      </span>
-      <b class="w-[32px] text-right text-[11px] text-ink">
-        {value == null ? "--" : `${Math.round(value)}%`}
-      </b>
-      {timer ? (
-        <time class="w-[54px] shrink-0 text-right text-[10px] text-ink-muted">{timer}</time>
-      ) : null}
+function Quota({ account, now }: { account: Ranked; now: number }) {
+  const fiveTimer = resolveFiveHourTimerLabel(account, now, !account.readError);
+  const weeklyDisplay = resolveWeeklyDisplay(account, now, !account.readError);
+  const row = (label: string, value: number | null, timer?: string, history?: string) => (
+    <div class="space-y-[3px] text-[11px] tabular-nums">
+      <div class="flex flex-wrap items-baseline justify-between gap-x-[5px]">
+        <span class="text-ink-muted">{label}</span>
+        {value !== null && (
+          <b class="text-ink">{`${Math.round(value)}%${history ? "" : " left"}`}</b>
+        )}
+        {timer && <span class="text-ink-muted">{timer}</span>}
+        {history && <span class="text-ink-muted">{history}</span>}
+      </div>
+      {value !== null && (
+        <div class="h-[5px] overflow-hidden rounded-full bg-line">
+          <div
+            class={`h-full rounded-full ${tone(value)}`}
+            style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+          />
+        </div>
+      )}
     </div>
   );
-  if (compact)
-    return (
-      <div class="mt-[4px] flex min-w-0 gap-[8px] text-[11px] tabular-nums text-ink-muted">
-        <span>
-          5h <b class="text-ink">{five == null ? "--" : `${Math.round(five)}%`}</b>
-        </span>
-        <span>·</span>
-        <span>
-          Wk <b class="text-ink">{weekly == null ? "--" : `${Math.round(weekly)}%`}</b>
-        </span>
-      </div>
-    );
+  const weekly =
+    weeklyDisplay.kind === "fresh" || weeklyDisplay.kind === "history"
+      ? weeklyDisplay.remaining
+      : null;
+  const countdown =
+    "countdown" in weeklyDisplay && weeklyDisplay.countdown !== "--"
+      ? `resets in ${weeklyDisplay.countdown}`
+      : undefined;
   return (
     <div class="mt-[7px] space-y-[5px]">
-      {row("5h", five, fiveTimer?.kind === "countdown" ? fiveTimer.text : undefined)}
+      {row("5h", account.readError ? null : account.fiveHourRemainingPercent, fiveTimer?.text)}
       {row(
-        "Wk",
+        weekly === null ? "Weekly unverified" : "Weekly",
         weekly,
-        weeklyDisplay.kind !== "awaiting" &&
-          "countdown" in weeklyDisplay &&
-          weeklyDisplay.countdown !== "--"
-          ? weeklyDisplay.countdown
-          : undefined,
+        countdown,
+        weeklyDisplay.kind === "history" ? `Last read ${weeklyDisplay.lastReadAge} ago` : undefined,
       )}
     </div>
   );
@@ -249,10 +235,10 @@ export function HeroCard({
           </button>
         </div>
       ) : null}
-      {optimal && current.next ? (
+      {optimal && current.next && accountKey(current.next) !== activeKey ? (
         <div class="mt-[8px] rounded-[10px] border border-line bg-surface px-[10px] py-[8px]">
           <div class="flex items-center justify-between gap-[6px] text-[11px] font-semibold text-ink-muted">
-            <span>Next Dive #2 🌊</span>
+            <span>{current.next.status === "idle" ? "Manual backup" : "Next Dive #2 🌊"}</span>
             <button
               type="button"
               onClick={() => current.next && onSwitch(accountKey(current.next))}
@@ -262,8 +248,10 @@ export function HeroCard({
             </button>
           </div>
           <Email account={current.next} />
-          <Quota account={current.next} now={now} compact />
+          <Quota account={current.next} now={now} />
         </div>
+      ) : optimal ? (
+        <p class="mt-[8px] text-[11px] text-ink-muted">No backup pick</p>
       ) : null}
     </section>
   );

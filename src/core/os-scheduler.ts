@@ -57,6 +57,13 @@ const defaultRun: OsCommandRunner = async (file, args, options) => {
         if (code === 0) resolve(stdout);
         else reject(new Error(`${file} exited ${code}: ${stderr.trim() || stdout.trim()}`));
       });
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`${file} timed out`));
+      }, 15_000);
+      child.once("close", () => clearTimeout(timer));
+      child.once("error", () => clearTimeout(timer));
+      child.stdin.on("error", reject);
       child.stdin.end(options.input, "utf8");
     });
   }
@@ -100,12 +107,15 @@ export function buildCronLine(options: {
   nodePath: string;
   scriptPath: string;
   logPath: string;
+  environmentPath?: string;
 }): string {
   const interval = clampInterval(options.intervalMinutes);
   assertSafePath(options.nodePath, "node");
   assertSafePath(options.scriptPath, "script");
   assertSafePath(options.logPath, "log");
-  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
+  const prefix = options.environmentPath ? `PATH=${posixQuote(options.environmentPath)} ` : "";
+  if (options.environmentPath) assertSafePath(options.environmentPath, "PATH");
+  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${prefix}${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
 }
 
 export function updateCrontab(existing: string, cronLine: string | null): string {
@@ -283,6 +293,7 @@ export async function syncOsSchedule(
           nodePath,
           scriptPath: options.scriptPath,
           logPath,
+          environmentPath: process.env.PATH,
         })
       : null;
     const updated = updateCrontab(existing, line);

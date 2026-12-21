@@ -25,6 +25,7 @@ import { claude } from "../src/providers/claude";
 import { codex } from "../src/providers/codex";
 import {
   buildProviderSnapshots,
+  getOrcaDataRoot,
   lookupFallbackWindow,
   mergeQuotaReadings,
   parseAccountListJson,
@@ -77,6 +78,63 @@ test("Orca scalar settings and provider maps round trip and reject malformed val
     { providerCustomArgs: { claude: "--args" } },
   ])
     assert.throws(() => parseSettings(raw));
+});
+
+test("Linux uses the actual Orca data directory and honors host overrides", () => {
+  assert.equal(
+    getOrcaDataRoot("linux", { XDG_CONFIG_HOME: "/config" }, "/home/user"),
+    join("/config", "orca"),
+  );
+  assert.equal(
+    getOrcaDataRoot("linux", { ORCA_USER_DATA_PATH: "/custom/orca" }, "/home/user"),
+    "/custom/orca",
+  );
+});
+
+test("Orca native per-account readings are scoped to the correct account", () => {
+  const reading = {
+    updatedAt: now,
+    status: "ok",
+    session: { usedPercent: 20 },
+    weekly: { usedPercent: 40 },
+  };
+  const listResult = parseAccountListJson(
+    JSON.stringify({
+      ok: true,
+      result: {
+        codex: { accounts: [{ id: "a" }, { id: "b" }, { id: "c" }], activeAccountId: "a" },
+        antigravity: { accounts: [{ id: "g" }], activeAccountId: "g" },
+        rateLimits: {
+          codex: { ...reading, usageMetadata: { readingAccount: { accountId: "a" } } },
+          inactiveCodexAccounts: [
+            {
+              accountId: "b",
+              rateLimits: { ...reading, usageMetadata: { readingAccount: { accountId: "b" } } },
+            },
+            {
+              accountId: "c",
+              rateLimits: { ...reading, usageMetadata: { readingAccount: { accountId: "b" } } },
+            },
+          ],
+          antigravityAccounts: [{ accountId: "g", rateLimits: reading }],
+        },
+      },
+    }),
+  );
+  const snapshots = (provider: string) =>
+    buildProviderSnapshots({
+      provider,
+      listResult,
+      readings: null,
+      availableModels: [],
+      nowMs: now,
+      resolveProfileDir: () => undefined,
+    });
+  assert.deepEqual(
+    snapshots("codex").map((a) => a.weeklyRemainingPercent),
+    [60, 60, null],
+  );
+  assert.equal(snapshots("antigravity")[0].weeklyRemainingPercent, 60);
 });
 
 test("Only the reading account gets live quota. History is scoped, in seconds, and expires", () => {
