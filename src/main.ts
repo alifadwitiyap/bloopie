@@ -126,6 +126,14 @@ export default async function activate(
   detectActive = detectProviderActive,
 ): Promise<void> {
   const stateDir = getStateDir();
+  const orcaDataPath = process.env.ORCA_USER_DATA_PATH;
+  if (
+    (process.platform === "win32" || process.platform === "linux") &&
+    orcaDataPath &&
+    !path.isAbsolute(orcaDataPath)
+  ) {
+    process.env.ORCA_USER_DATA_PATH = path.resolve(orcaDataPath);
+  }
   const serialize = createSerializer();
   const disposables: Disposable[] = [];
 
@@ -686,6 +694,7 @@ export default async function activate(
         intervalMinutes: settings.pollIntervalMinutes,
         scriptPath: resolveCliBoopPath(),
         logPath: path.join(stateDir, "cli-boop.log"),
+        stateDir,
       });
       const message = result.ok
         ? enabled

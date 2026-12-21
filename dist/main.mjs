@@ -596,317 +596,31 @@ function explore(accounts, view, settings, now) {
 
 // src/core/os-scheduler.ts
 import { execFile } from "node:child_process";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import path from "node:path";
+import { mkdir as mkdir2, readFile as readFile3, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import path3 from "node:path";
 import { promisify } from "node:util";
-var execFileAsync = promisify(execFile);
-var WINDOWS_TASK_NAME = "Bloopie";
-var LEGACY_WINDOWS_TASK_NAME = "OrcaBoop";
-var LAUNCHD_LABEL = "dev.orca.boop";
-var CRON_MARKER = "# bloopie";
-var LEGACY_CRON_MARKER = "# orca-boop";
-var defaultRun = async (file, args, options) => {
-  if (options?.input !== void 0) {
-    const { spawn: spawn2 } = await import("node:child_process");
-    return await new Promise((resolve, reject) => {
-      const child = spawn2(file, args, {
-        env: options.env ?? process.env,
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"]
-      });
-      let stdout2 = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => {
-        stdout2 += chunk.toString("utf8");
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
-      });
-      child.on("error", reject);
-      child.on("close", (code) => {
-        if (code === 0) resolve(stdout2);
-        else reject(new Error(`${file} exited ${code}: ${stderr.trim() || stdout2.trim()}`));
-      });
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(new Error(`${file} timed out`));
-      }, 15e3);
-      child.once("close", () => clearTimeout(timer));
-      child.once("error", () => clearTimeout(timer));
-      child.stdin.on("error", reject);
-      child.stdin.end(options.input, "utf8");
-    });
-  }
-  const { stdout } = await execFileAsync(file, args, {
-    env: options?.env ?? process.env,
-    windowsHide: true,
-    timeout: 15e3,
-    maxBuffer: 1024 * 1024
-  });
-  return stdout;
-};
-function assertSafePath(value, label) {
-  if (!value || /[\0\r\n]/.test(value)) {
-    throw new Error(`Invalid ${label} path`);
-  }
-}
-function clampInterval(minutes) {
-  if (!Number.isInteger(minutes) || minutes < 2 || minutes > 60) {
-    throw new Error(`Invalid intervalMinutes: ${minutes}`);
-  }
-  return minutes;
-}
-function shellQuote(value) {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-function posixQuote(value) {
-  return shellQuote(value).replaceAll("%", "\\%");
-}
-function xmlEscape(value) {
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
-}
-function buildCronLine(options) {
-  const interval = clampInterval(options.intervalMinutes);
-  assertSafePath(options.nodePath, "node");
-  assertSafePath(options.scriptPath, "script");
-  assertSafePath(options.logPath, "log");
-  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
-}
-function updateCrontab(existing, cronLine) {
-  const kept = existing.split(/\r?\n/).filter(
-    (line) => line.length > 0 && !line.trimEnd().endsWith(CRON_MARKER) && !line.trimEnd().endsWith(LEGACY_CRON_MARKER)
-  );
-  if (cronLine) kept.push(cronLine);
-  return kept.length > 0 ? `${kept.join("\n")}
-` : "";
-}
-function buildLaunchdPlist(options) {
-  const interval = clampInterval(options.intervalMinutes);
-  assertSafePath(options.nodePath, "node");
-  assertSafePath(options.scriptPath, "script");
-  assertSafePath(options.logPath, "log");
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    "<dict>",
-    "  <key>Label</key>",
-    `  <string>${xmlEscape(LAUNCHD_LABEL)}</string>`,
-    "  <key>ProgramArguments</key>",
-    "  <array>",
-    `    <string>${xmlEscape(options.nodePath)}</string>`,
-    `    <string>${xmlEscape(options.scriptPath)}</string>`,
-    "  </array>",
-    "  <key>StartInterval</key>",
-    `  <integer>${interval * 60}</integer>`,
-    "  <key>StandardOutPath</key>",
-    `  <string>${xmlEscape(options.logPath)}</string>`,
-    "  <key>StandardErrorPath</key>",
-    `  <string>${xmlEscape(options.logPath)}</string>`,
-    "  <key>RunAtLoad</key>",
-    "  <false/>",
-    "</dict>",
-    "</plist>",
-    ""
-  ].join("\n");
-}
-function buildWindowsTaskArgs(options) {
-  if (!options.enabled) {
-    return {
-      file: "schtasks",
-      args: ["/Delete", "/F", "/TN", WINDOWS_TASK_NAME]
-    };
-  }
-  const interval = clampInterval(options.intervalMinutes);
-  const nodePath = options.nodePath ?? process.execPath;
-  assertSafePath(nodePath, "node");
-  assertSafePath(options.scriptPath, "script");
-  if (options.wake) {
-    const script = [
-      "$ErrorActionPreference = 'Stop'",
-      `$action = New-ScheduledTaskAction -Execute $env:BLOOPIE_NODE -Argument ('"' + $env:BLOOPIE_SCRIPT + '"')`,
-      "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:BLOOPIE_INTERVAL))",
-      "$settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable",
-      `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`
-    ].join("; ");
-    return {
-      file: "powershell.exe",
-      args: ["-NoProfile", "-NonInteractive", "-Command", script],
-      env: {
-        ...process.env,
-        BLOOPIE_NODE: nodePath,
-        BLOOPIE_SCRIPT: options.scriptPath,
-        BLOOPIE_INTERVAL: String(interval)
-      }
-    };
-  }
-  return {
-    file: "schtasks",
-    args: [
-      "/Create",
-      "/F",
-      "/TN",
-      WINDOWS_TASK_NAME,
-      "/TR",
-      `"${nodePath}" "${options.scriptPath}"`,
-      "/SC",
-      "MINUTE",
-      "/MO",
-      String(interval)
-    ]
-  };
-}
-async function syncOsSchedule(options, deps = {}) {
-  const platform = deps.platform ?? process.platform;
-  const home = deps.homeDir ?? homedir();
-  const run = deps.run ?? defaultRun;
-  const writeText = deps.writeText ?? ((p, c) => writeFile(p, c, "utf8"));
-  const removeFile = deps.removeFile ?? ((p) => unlink(p));
-  const ensureDir = deps.ensureDir ?? (async (d) => {
-    await mkdir(d, { recursive: true });
-  });
-  try {
-    const nodePath = options.nodePath ?? (options.enabled && process.versions.electron ? (await execFileAsync("node", ["-p", "process.execPath"], {
-      windowsHide: true,
-      timeout: 5e3
-    })).stdout.trim() : process.execPath);
-    const logPath = options.logPath ?? path.join(path.dirname(options.scriptPath), "cli-boop.log");
-    if (platform === "win32") {
-      try {
-        await run("schtasks", ["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME]);
-      } catch {
-      }
-      const cmd = buildWindowsTaskArgs({ ...options, nodePath, logPath });
-      await run(cmd.file, cmd.args, cmd.env ? { env: cmd.env } : void 0);
-      return { ok: true };
-    }
-    if (platform === "darwin") {
-      const agentsDir = path.join(home, "Library", "LaunchAgents");
-      const plistPath = path.join(agentsDir, `${LAUNCHD_LABEL}.plist`);
-      if (!options.enabled) {
-        try {
-          await run("launchctl", ["unload", "-w", plistPath]);
-        } catch {
-        }
-        try {
-          await removeFile(plistPath);
-        } catch (error) {
-          if (error.code !== "ENOENT") throw error;
-        }
-        return { ok: true };
-      }
-      await ensureDir(agentsDir);
-      if (await isOsScheduleEnabled(deps)) await run("launchctl", ["unload", "-w", plistPath]);
-      await writeText(
-        plistPath,
-        buildLaunchdPlist({
-          intervalMinutes: options.intervalMinutes,
-          nodePath,
-          scriptPath: options.scriptPath,
-          logPath
-        })
-      );
-      await run("launchctl", ["load", "-w", plistPath]);
-      return { ok: true };
-    }
-    let existing = "";
-    try {
-      existing = await run("crontab", ["-l"], { env: { ...process.env, LC_ALL: "C" } });
-    } catch (error) {
-      if (!/no crontab for /i.test(String(error))) throw error;
-    }
-    const launcher = path.join(path.dirname(logPath), "cron-launch.sh");
-    let line = null;
-    if (options.enabled) {
-      for (const [label, value] of Object.entries({
-        node: nodePath,
-        script: options.scriptPath,
-        log: logPath
-      }))
-        assertSafePath(value, label);
-      const environment = [
-        "PATH",
-        "ORCA_USER_DATA_PATH",
-        "ORCA_BOOP_STATE_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_STATE_HOME"
-      ].flatMap((name) => {
-        const value = process.env[name];
-        if (!value) return [];
-        assertSafePath(value, name);
-        return [`export ${name}=${shellQuote(value)}`];
-      });
-      await ensureDir(path.dirname(launcher));
-      await writeText(
-        launcher,
-        [
-          "#!/bin/sh",
-          ...environment,
-          `exec ${shellQuote(nodePath)} ${shellQuote(options.scriptPath)}`,
-          ""
-        ].join("\n")
-      );
-      line = buildCronLine({
-        intervalMinutes: options.intervalMinutes,
-        nodePath: "/bin/sh",
-        scriptPath: launcher,
-        logPath
-      });
-    }
-    const updated = updateCrontab(existing, line);
-    await run("crontab", ["-"], { input: updated });
-    if (!options.enabled) {
-      try {
-        await removeFile(launcher);
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
-    }
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-async function isOsScheduleEnabled(deps = {}) {
-  const platform = deps.platform ?? process.platform;
-  const home = deps.homeDir ?? homedir();
-  const run = deps.run ?? defaultRun;
-  const readText = deps.readText ?? ((p) => readFile(p, "utf8"));
-  try {
-    if (platform === "win32") {
-      await run("schtasks", ["/Query", "/TN", WINDOWS_TASK_NAME]);
-      return true;
-    }
-    if (platform === "darwin") {
-      const plistPath = path.join(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
-      const text = await readText(plistPath);
-      return text.includes(LAUNCHD_LABEL);
-    }
-    const crontab = await run("crontab", ["-l"]);
-    return crontab.split(/\r?\n/).some((line) => line.trimEnd().endsWith(CRON_MARKER));
-  } catch {
-    return false;
-  }
-}
-
-// src/providers/orca-cli.ts
-import { execFile as execFile2 } from "node:child_process";
-import { constants, realpathSync, statSync } from "node:fs";
-import { access, mkdtemp, rm } from "node:fs/promises";
-import os2 from "node:os";
-import path4 from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 
 // src/providers/quota-store.ts
-import { readFile as readFile3 } from "node:fs/promises";
+import { readFile as readFile2 } from "node:fs/promises";
 import os from "node:os";
-import path3 from "node:path";
+import path2 from "node:path";
 
 // src/core/state.ts
-import { mkdir as mkdir2, open, readFile as readFile2, rename, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import path2 from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rmdir,
+  unlink,
+  writeFile
+} from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
 
 // orca-plugin.json
 var orca_plugin_default = {
@@ -1250,15 +964,15 @@ function defaultPersistedState() {
   };
 }
 function getStateDir(env = process.env, platform = process.platform) {
-  if (env.BLOOPIE_STATE_DIR) return env.BLOOPIE_STATE_DIR;
-  if (env.ORCA_BOOP_STATE_DIR) return env.ORCA_BOOP_STATE_DIR;
+  const configured = env.BLOOPIE_STATE_DIR || env.ORCA_BOOP_STATE_DIR;
+  if (configured) return platform === "darwin" ? configured : path.resolve(configured);
   if (platform === "win32") {
-    return path2.join(env.LOCALAPPDATA ?? path2.join(homedir2(), "AppData", "Local"), "bloopie");
+    return path.resolve(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
   }
   if (platform === "darwin") {
-    return path2.join(homedir2(), "Library", "Application Support", "bloopie");
+    return path.join(homedir(), "Library", "Application Support", "bloopie");
   }
-  return path2.join(env.XDG_STATE_HOME ?? path2.join(homedir2(), ".local", "state"), "bloopie");
+  return path.resolve(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
 }
 function isStringArray(value) {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -1334,23 +1048,31 @@ function appendActivity(list, message, level, at) {
   return [...list, { at, message, level }].slice(-MAX_ACTIVITY);
 }
 async function atomicWriteJson(filePath, data) {
-  await mkdir2(path2.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile2(tmp, JSON.stringify(data, null, 2), { mode: 384, flag: "wx" });
-  await rename(tmp, filePath);
+  await atomicWriteText(filePath, JSON.stringify(data, null, 2));
+}
+async function atomicWriteText(filePath, contents) {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(tmp, contents, { mode: 384, flag: "wx" });
+  try {
+    await rename(tmp, filePath);
+  } catch (error) {
+    await unlink(tmp);
+    throw error;
+  }
 }
 async function loadDiskState(stateDir = getStateDir(), fallback = defaultPersistedState()) {
   try {
-    const raw = await readFile2(path2.join(stateDir, "state.json"), "utf8");
+    const raw = await readFile(path.join(stateDir, "state.json"), "utf8");
     return sanitizePersistedState(JSON.parse(raw));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     if (stateDir.endsWith("bloopie")) {
       const legacyDir = `${stateDir.slice(0, -"bloopie".length)}orca-boop`;
       try {
-        const legacy = await readFile2(path2.join(legacyDir, "state.json"), "utf8");
+        const legacy = await readFile(path.join(legacyDir, "state.json"), "utf8");
         const migrated = sanitizePersistedState(JSON.parse(legacy));
-        await atomicWriteJson(path2.join(stateDir, "state.json"), migrated);
+        await atomicWriteJson(path.join(stateDir, "state.json"), migrated);
         return migrated;
       } catch (legacyError) {
         if (legacyError.code !== "ENOENT") throw legacyError;
@@ -1360,10 +1082,10 @@ async function loadDiskState(stateDir = getStateDir(), fallback = defaultPersist
   }
 }
 async function saveDiskState(state, stateDir = getStateDir()) {
-  await atomicWriteJson(path2.join(stateDir, "state.json"), state);
+  await atomicWriteJson(path.join(stateDir, "state.json"), state);
 }
 async function saveDiskSettings(settings, stateDir = getStateDir()) {
-  await atomicWriteJson(path2.join(stateDir, "settings.json"), settings);
+  await atomicWriteJson(path.join(stateDir, "settings.json"), settings);
 }
 function createSerializer() {
   let chain = Promise.resolve();
@@ -1374,57 +1096,134 @@ function createSerializer() {
   };
 }
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var LEGACY_LOCK_GRACE_MS = 6e4;
+var errorCode = (error) => error.code;
+function isWindowsLockContention(error) {
+  return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(error) ?? "");
+}
+async function retryWindowsLockOperation(operation) {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (retries === 8 || !isWindowsLockContention(error)) throw error;
+      await sleep(10);
+    }
+  }
+}
+function ownerExited(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+  return false;
+}
+async function removeLockOwner(lockPath, owner) {
+  if (owner) {
+    await retryWindowsLockOperation(() => unlink(path.join(lockPath, owner))).catch((error) => {
+      if (errorCode(error) !== "ENOENT") throw error;
+    });
+  }
+  await retryWindowsLockOperation(async () => {
+    try {
+      await rmdir(lockPath);
+    } catch (error) {
+      if (isWindowsLockContention(error) && (await readdir(lockPath)).length > 0) return;
+      throw error;
+    }
+  }).catch((error) => {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(errorCode(error) ?? "")) throw error;
+  });
+}
+async function recoverDiskLock(lockPath) {
+  try {
+    const entries = await retryWindowsLockOperation(() => readdir(lockPath));
+    if (entries.length > 1) return false;
+    const match = entries[0]?.match(/^owner-(\d+)-[a-f0-9-]{36}$/);
+    if (entries.length && (!match || !ownerExited(Number(match[1])))) return false;
+    await removeLockOwner(lockPath, entries[0]);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+}
+async function recoverLegacyLock(lockPath) {
+  try {
+    const info = await lstat(lockPath);
+    if (!info.isFile()) return false;
+    const raw = await readFile(lockPath, "utf8");
+    try {
+      const owner = JSON.parse(raw);
+      if (!owner || typeof owner.token !== "string" || !ownerExited(owner.pid ?? 0)) return false;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      if (Date.now() - info.mtimeMs < LEGACY_LOCK_GRACE_MS) return false;
+    }
+    const current = await lstat(lockPath);
+    if (!current.isFile() || current.ino !== info.ino || current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs || current.size !== info.size)
+      return false;
+    await unlink(lockPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+}
 async function withDiskLock(stateDir, fn, options = {}) {
   const timeoutMs = options.timeoutMs ?? 15e3;
   const pollMs = options.pollMs ?? 50;
-  const lockPath = path2.join(stateDir, "boop.lock");
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + timeoutMs;
-  await mkdir2(stateDir, { recursive: true });
-  while (true) {
-    try {
-      const handle = await open(lockPath, "wx");
+  const lockPath = path.join(stateDir, "boop.lock");
+  const gate = `${lockPath}.d`;
+  const owner = `owner-${process.pid}-${randomUUID()}`;
+  const staging = `${gate}.${owner}.tmp`;
+  const deadline = performance.now() + timeoutMs;
+  const checkDeadline = () => {
+    if (performance.now() >= deadline) throw new Error(`Timed out waiting for lock: ${lockPath}`);
+  };
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(staging, { mode: 448 });
+  try {
+    await writeFile(path.join(staging, owner), JSON.stringify({ pid: process.pid, token: owner }), {
+      flag: "wx",
+      mode: 384
+    });
+    while (true) {
       try {
-        await handle.writeFile(JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8");
-      } finally {
-        await handle.close();
-      }
-      break;
-    } catch (err) {
-      const code = err.code;
-      if (code !== "EEXIST") throw err;
-      try {
-        const raw = await readFile2(lockPath, "utf8");
-        const owner = raw.startsWith("{") && raw.endsWith("}") ? JSON.parse(raw) : null;
-        const pid = owner?.pid;
-        if (Number.isInteger(pid) && pid > 0 && pid <= 2147483647 && typeof owner.token === "string") {
-          try {
-            process.kill(pid, 0);
-          } catch (error) {
-            if (error.code === "ESRCH" && await readFile2(lockPath, "utf8") === raw) {
-              await unlink2(lockPath);
-              continue;
-            }
-          }
-        }
+        await rename(staging, gate);
+        break;
       } catch (error) {
-        if (error.code === "ENOENT") continue;
-        if (!(error instanceof SyntaxError)) throw error;
+        if (!["EEXIST", "ENOTEMPTY"].includes(errorCode(error) ?? "") && !isWindowsLockContention(error))
+          throw error;
+        checkDeadline();
+        if (!await recoverDiskLock(gate)) await sleep(pollMs);
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock: ${lockPath}`);
-      }
-      await sleep(pollMs);
     }
+  } catch (error) {
+    await removeLockOwner(staging, owner);
+    throw error;
   }
   try {
-    return await fn();
-  } finally {
-    try {
-      const raw = await readFile2(lockPath, "utf8");
-      if (raw.includes(token)) await unlink2(lockPath);
-    } catch {
+    while (true) {
+      try {
+        await link(path.join(gate, owner), lockPath);
+        break;
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        checkDeadline();
+        if (!await recoverLegacyLock(lockPath)) await sleep(pollMs);
+      }
     }
+    try {
+      return await fn();
+    } finally {
+      const raw = await readFile(lockPath, "utf8");
+      if (JSON.parse(raw)?.token === owner) await unlink(lockPath);
+    }
+  } finally {
+    await removeLockOwner(gate, owner);
   }
 }
 
@@ -1467,15 +1266,15 @@ function parseUpdatedAtMs(value) {
   return null;
 }
 function getOrcaDataRoot(platform = process.platform, env = process.env, homeDir = os.homedir()) {
-  if (env.ORCA_USER_DATA_PATH && path3.isAbsolute(env.ORCA_USER_DATA_PATH))
+  if (env.ORCA_USER_DATA_PATH && path2.isAbsolute(env.ORCA_USER_DATA_PATH))
     return env.ORCA_USER_DATA_PATH;
   if (platform === "win32") {
-    return env.APPDATA ? path3.join(env.APPDATA, "Orca") : path3.join(homeDir, "AppData", "Roaming", "Orca");
+    return env.APPDATA ? path2.join(env.APPDATA, "Orca") : path2.join(homeDir, "AppData", "Roaming", "Orca");
   }
   if (platform === "darwin") {
-    return path3.join(homeDir, "Library", "Application Support", "Orca");
+    return path2.join(homeDir, "Library", "Application Support", "Orca");
   }
-  return env.XDG_CONFIG_HOME ? path3.join(env.XDG_CONFIG_HOME, "orca") : path3.join(homeDir, ".config", "orca");
+  return env.XDG_CONFIG_HOME ? path2.join(env.XDG_CONFIG_HOME, "orca") : path2.join(homeDir, ".config", "orca");
 }
 function isSafeAccountId(accountId) {
   if (!accountId || accountId.length > 200) return false;
@@ -1560,17 +1359,17 @@ function parseRateWindow(window, updatedAtMs, nowMs, isAntigravitySession = fals
 }
 async function readUsageReadings(dataRoot = getOrcaDataRoot()) {
   try {
-    const filePath = path3.join(dataRoot, "orca-usage-readings.json");
-    const raw = await readFile3(filePath, "utf8");
+    const filePath = path2.join(dataRoot, "orca-usage-readings.json");
+    const raw = await readFile2(filePath, "utf8");
     return parseUsageReadingsJson(raw);
   } catch {
     return null;
   }
 }
 async function storedQuotaReadings(provider, stateDir = getStateDir(), accountId, points) {
-  const dir = path3.join(stateDir, "quota");
-  const file = path3.join(dir, `${provider}.json`);
-  const read = async () => parseUsageReadingsJson(await readFile3(file, "utf8").catch(() => "")) ?? {
+  const dir = path2.join(stateDir, "quota");
+  const file = path2.join(dir, `${provider}.json`);
+  const read = async () => parseUsageReadingsJson(await readFile2(file, "utf8").catch(() => "")) ?? {
     version: 1,
     series: {}
   };
@@ -1641,6 +1440,314 @@ function mergeQuotaReadings(history, snapshots) {
   }
   return { version: 1, series };
 }
+
+// src/core/os-scheduler.ts
+var execFileAsync = promisify(execFile);
+var WINDOWS_TASK_NAME = "Bloopie";
+var LEGACY_WINDOWS_TASK_NAME = "OrcaBoop";
+var LAUNCHD_LABEL = "dev.orca.boop";
+var CRON_MARKER = "# bloopie";
+var LEGACY_CRON_MARKER = "# orca-boop";
+var WINDOWS_SCHEDULE_CONFIG = "windows-schedule.json";
+var defaultRun = async (file, args, options) => {
+  if (options?.input !== void 0) {
+    const { spawn: spawn2 } = await import("node:child_process");
+    return await new Promise((resolve, reject) => {
+      const child = spawn2(file, args, {
+        env: options.env ?? process.env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      let stdout2 = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout2 += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code === 0) resolve(stdout2);
+        else reject(new Error(`${file} exited ${code}: ${stderr.trim() || stdout2.trim()}`));
+      });
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`${file} timed out`));
+      }, 15e3);
+      child.once("close", () => clearTimeout(timer));
+      child.once("error", () => clearTimeout(timer));
+      child.stdin.on("error", reject);
+      child.stdin.end(options.input, "utf8");
+    });
+  }
+  const { stdout } = await execFileAsync(file, args, {
+    env: options?.env ?? process.env,
+    windowsHide: true,
+    timeout: 15e3,
+    maxBuffer: 1024 * 1024
+  });
+  return stdout;
+};
+function assertSafePath(value, label) {
+  if (!value || /[\0\r\n]/.test(value)) {
+    throw new Error(`Invalid ${label} path`);
+  }
+}
+function clampInterval(minutes) {
+  if (!Number.isInteger(minutes) || minutes < 2 || minutes > 60) {
+    throw new Error(`Invalid intervalMinutes: ${minutes}`);
+  }
+  return minutes;
+}
+function shellQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+function posixQuote(value) {
+  return shellQuote(value).replaceAll("%", "\\%");
+}
+function xmlEscape(value) {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+}
+function buildCronLine(options) {
+  clampInterval(options.intervalMinutes);
+  assertSafePath(options.nodePath, "node");
+  assertSafePath(options.scriptPath, "script");
+  assertSafePath(options.logPath, "log");
+  return `* * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
+}
+function isBloopieCronLine(line) {
+  return line.trimEnd().endsWith(CRON_MARKER) || line.trimEnd().endsWith(LEGACY_CRON_MARKER);
+}
+function updateCrontab(existing, cronLine) {
+  const kept = existing.replace(/\r?\n$/, "").split(/\r?\n/).filter((line) => !isBloopieCronLine(line));
+  if (!existing) kept.pop();
+  if (cronLine) kept.push(cronLine);
+  return kept.length > 0 ? `${kept.join("\n")}
+` : "";
+}
+function isMissingCrontab(error) {
+  const { code, stderr } = error;
+  if (code !== 1 || typeof stderr !== "string") return false;
+  return /^(?:no crontab for [^\r\n]+|crontab: can't open '[^'\r\n]+': No such file or directory)$/.test(
+    stderr.trim()
+  );
+}
+function scheduleEnvironment(stateDir, platform, home) {
+  const command = process.env.ORCA_CLI_COMMAND ?? "";
+  return {
+    BLOOPIE_STATE_DIR: stateDir,
+    ORCA_CLI_COMMAND: command.includes(path3.sep) || command.includes("/") ? path3.resolve(command) : command,
+    ORCA_USER_DATA_PATH: path3.resolve(
+      process.env.ORCA_USER_DATA_PATH || getOrcaDataRoot(platform, process.env, home)
+    ),
+    PATH: (process.env.PATH ?? "").split(path3.delimiter).filter(Boolean).map((dir) => path3.resolve(dir)).join(path3.delimiter)
+  };
+}
+function buildLaunchdPlist(options) {
+  const interval = clampInterval(options.intervalMinutes);
+  assertSafePath(options.nodePath, "node");
+  assertSafePath(options.scriptPath, "script");
+  assertSafePath(options.logPath, "log");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${xmlEscape(LAUNCHD_LABEL)}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    `    <string>${xmlEscape(options.nodePath)}</string>`,
+    `    <string>${xmlEscape(options.scriptPath)}</string>`,
+    "  </array>",
+    "  <key>StartInterval</key>",
+    `  <integer>${interval * 60}</integer>`,
+    "  <key>StandardOutPath</key>",
+    `  <string>${xmlEscape(options.logPath)}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${xmlEscape(options.logPath)}</string>`,
+    "  <key>RunAtLoad</key>",
+    "  <false/>",
+    "</dict>",
+    "</plist>",
+    ""
+  ].join("\n");
+}
+function buildWindowsTaskArgs(options, configPath) {
+  if (!options.enabled) {
+    return {
+      file: "schtasks",
+      args: ["/Delete", "/F", "/TN", WINDOWS_TASK_NAME]
+    };
+  }
+  const interval = clampInterval(options.intervalMinutes);
+  const nodePath = options.nodePath ?? process.execPath;
+  assertSafePath(nodePath, "node");
+  assertSafePath(options.scriptPath, "script");
+  if (configPath) assertSafePath(configPath, "schedule configuration");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$action = New-ScheduledTaskAction -Execute $env:BLOOPIE_NODE -Argument $env:BLOOPIE_ARGS",
+    "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:BLOOPIE_INTERVAL))",
+    `$settings = New-ScheduledTaskSettingsSet${options.wake ? " -WakeToRun -StartWhenAvailable" : ""}`,
+    `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`
+  ].join("; ");
+  return {
+    file: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-Command", script],
+    env: {
+      ...process.env,
+      BLOOPIE_NODE: nodePath,
+      BLOOPIE_ARGS: `"${options.scriptPath}"${configPath ? ` --schedule-config="${configPath}"` : ""}`,
+      BLOOPIE_INTERVAL: String(interval)
+    }
+  };
+}
+async function syncOsSchedule(options, deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const home = deps.homeDir ?? homedir2();
+  const run = deps.run ?? defaultRun;
+  const writeText = deps.writeText ?? ((p, c) => writeFile2(p, c, "utf8"));
+  const removeFile = deps.removeFile ?? ((p) => unlink2(p));
+  const ensureDir = deps.ensureDir ?? (async (d) => {
+    await mkdir2(d, { recursive: true });
+  });
+  try {
+    let nodePath = options.nodePath ?? (options.enabled && process.versions.electron ? (await execFileAsync("node", ["-p", "process.execPath"], {
+      windowsHide: true,
+      timeout: 5e3
+    })).stdout.replace(/\r?\n$/, "") : process.execPath);
+    let logPath = options.logPath ?? path3.join(path3.dirname(options.scriptPath), "cli-boop.log");
+    if (platform === "darwin") {
+      const agentsDir = path3.join(home, "Library", "LaunchAgents");
+      const plistPath = path3.join(agentsDir, `${LAUNCHD_LABEL}.plist`);
+      if (!options.enabled) {
+        try {
+          await run("launchctl", ["unload", "-w", plistPath]);
+        } catch {
+        }
+        try {
+          await removeFile(plistPath);
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+        return { ok: true };
+      }
+      await ensureDir(agentsDir);
+      if (await isOsScheduleEnabled(deps)) await run("launchctl", ["unload", "-w", plistPath]);
+      await writeText(
+        plistPath,
+        buildLaunchdPlist({
+          intervalMinutes: options.intervalMinutes,
+          nodePath,
+          scriptPath: options.scriptPath,
+          logPath
+        })
+      );
+      await run("launchctl", ["load", "-w", plistPath]);
+      return { ok: true };
+    }
+    const stateDir = path3.resolve(options.stateDir ?? getStateDir(process.env, platform));
+    if (options.enabled) {
+      assertSafePath(nodePath, "node");
+      assertSafePath(options.scriptPath, "script");
+      assertSafePath(logPath, "log");
+    }
+    const scriptPath = path3.resolve(options.scriptPath);
+    nodePath = path3.resolve(nodePath);
+    logPath = path3.resolve(logPath);
+    if (platform === "win32") {
+      const configPath = path3.join(stateDir, WINDOWS_SCHEDULE_CONFIG);
+      const cmd = buildWindowsTaskArgs({ ...options, nodePath, scriptPath }, configPath);
+      if (options.enabled) {
+        await atomicWriteJson(configPath, scheduleEnvironment(stateDir, platform, home));
+        await run(cmd.file, cmd.args, cmd.env ? { env: cmd.env } : void 0);
+      }
+      try {
+        await run("schtasks", ["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME]);
+      } catch {
+      }
+      if (!options.enabled) {
+        await run(cmd.file, cmd.args);
+        await removeFile(configPath).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }
+      return { ok: true };
+    }
+    let existing = "";
+    try {
+      existing = await run("crontab", ["-l"], { env: { ...process.env, LC_ALL: "C" } });
+    } catch (error) {
+      if (!isMissingCrontab(error)) throw error;
+    }
+    const launcher = path3.join(path3.dirname(logPath), "cron-poll.sh");
+    let line = null;
+    if (options.enabled) {
+      const environment = Object.entries(scheduleEnvironment(stateDir, platform, home)).map(
+        ([name, value]) => `export ${name}=${shellQuote(value)}`
+      );
+      line = buildCronLine({
+        intervalMinutes: options.intervalMinutes,
+        nodePath: "/bin/sh",
+        scriptPath: launcher,
+        logPath
+      });
+      await ensureDir(path3.dirname(launcher));
+      await (deps.writeText ?? atomicWriteText)(
+        launcher,
+        [
+          "#!/bin/sh",
+          ...environment,
+          `exec ${shellQuote(nodePath)} ${shellQuote(scriptPath)} --cron`,
+          ""
+        ].join("\n")
+      );
+    }
+    const updated = updateCrontab(existing, line);
+    if (updated !== existing) await run("crontab", ["-"], { input: updated });
+    for (const file of options.enabled ? ["cron-launch.sh"] : ["cron-launch.sh", "cron-poll.sh"]) {
+      try {
+        await removeFile(path3.join(path3.dirname(logPath), file));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+async function isOsScheduleEnabled(deps = {}) {
+  const platform = deps.platform ?? process.platform;
+  const home = deps.homeDir ?? homedir2();
+  const run = deps.run ?? defaultRun;
+  const readText = deps.readText ?? ((p) => readFile3(p, "utf8"));
+  try {
+    if (platform === "win32") {
+      await run("schtasks", ["/Query", "/TN", WINDOWS_TASK_NAME]);
+      return true;
+    }
+    if (platform === "darwin") {
+      const plistPath = path3.join(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+      const text = await readText(plistPath);
+      return text.includes(LAUNCHD_LABEL);
+    }
+    const crontab = await run("crontab", ["-l"]);
+    return crontab.split(/\r?\n/).some(isBloopieCronLine);
+  } catch {
+    return false;
+  }
+}
+
+// src/providers/orca-cli.ts
+import { execFile as execFile2 } from "node:child_process";
+import { constants, realpathSync, statSync } from "node:fs";
+import { access, mkdtemp, rm } from "node:fs/promises";
+import os2 from "node:os";
+import path4 from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 // src/providers/snapshot-builder.ts
 function lookupAntigravityHistory(readings, accountId, nowMs) {
@@ -3374,6 +3481,10 @@ function formatStatusBar(accounts, settings, now) {
 }
 async function activate(orca, detectActive = detectProviderActive) {
   const stateDir = getStateDir();
+  const orcaDataPath = process.env.ORCA_USER_DATA_PATH;
+  if ((process.platform === "win32" || process.platform === "linux") && orcaDataPath && !path6.isAbsolute(orcaDataPath)) {
+    process.env.ORCA_USER_DATA_PATH = path6.resolve(orcaDataPath);
+  }
   const serialize = createSerializer();
   const disposables = [];
   const scheduleEnabled = isOsScheduleEnabled();
@@ -3827,7 +3938,8 @@ async function activate(orca, detectActive = detectProviderActive) {
         wake,
         intervalMinutes: settings.pollIntervalMinutes,
         scriptPath: resolveCliBoopPath(),
-        logPath: path6.join(stateDir, "cli-boop.log")
+        logPath: path6.join(stateDir, "cli-boop.log"),
+        stateDir
       });
       const message = result.ok ? enabled ? "OS scheduler synced" : "OS scheduler removed" : `OS scheduler sync failed: ${result.error}`;
       if (result.ok) persisted.osScheduled = enabled;

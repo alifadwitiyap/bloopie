@@ -96,6 +96,10 @@ orca plugin open alifadwitiyap.boop --panel boop
 
 On Linux, Boop resolves the Orca IDE CLI independently of the GNOME screen reader and uses the actual Orca data directory. On Windows it supports native provider executables and the npm-installed Codex/Claude launchers. Linux background scheduling requires a working `cron` service and Windows scheduling uses Task Scheduler. Install Node.js if you enable background scheduling from the Electron desktop app.
 
+After upgrading on Windows or Linux, restart the desktop worker and run **Bloopie: Sync OS Scheduler** once for each installation that uses background scheduling. Resync after changing the state directory, Orca paths, or executable search path so the scheduled runner picks up the new configuration. Existing jobs keep their previous behavior until resynced. On Linux, the resynced job uses a per-minute trigger and polls at the configured interval across hour boundaries.
+
+Keep the state directory on a filesystem that supports atomic renames and hard links, such as NTFS or ext4. When replacing an older installation, let any running boop finish before restarting the worker. The new runner honors live legacy lock owners and gives incomplete legacy locks one minute to finish publishing.
+
 ## Commands
 
 All commands are available from Orca's Command Palette, and clicking the **Bloopie** status bar item opens the panel directly.

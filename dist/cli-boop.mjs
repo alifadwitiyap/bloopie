@@ -1,3 +1,7 @@
+// src/cli-boop.ts
+import { readFile as readFile3 } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+
 // src/core/guard.ts
 var IDLE_RESET_THRESHOLD_MS = 299 * 6e4;
 var WEEKLY_URGENT_MS = 24 * 60 * 6e4;
@@ -225,7 +229,18 @@ function shouldStaggerBoop(account, accounts, ledger, now, staggeredBoopMinutes)
 }
 
 // src/core/state.ts
-import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rmdir,
+  unlink,
+  writeFile
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -559,6 +574,12 @@ function parseSettings(input) {
 
 // src/core/state.ts
 var MAX_ACTIVITY = 20;
+var SCHEDULE_ENV_KEYS = [
+  "BLOOPIE_STATE_DIR",
+  "ORCA_CLI_COMMAND",
+  "ORCA_USER_DATA_PATH",
+  "PATH"
+];
 function defaultPersistedState() {
   return {
     isolatedAccounts: [],
@@ -571,15 +592,15 @@ function defaultPersistedState() {
   };
 }
 function getStateDir(env = process.env, platform = process.platform) {
-  if (env.BLOOPIE_STATE_DIR) return env.BLOOPIE_STATE_DIR;
-  if (env.ORCA_BOOP_STATE_DIR) return env.ORCA_BOOP_STATE_DIR;
+  const configured = env.BLOOPIE_STATE_DIR || env.ORCA_BOOP_STATE_DIR;
+  if (configured) return platform === "darwin" ? configured : path.resolve(configured);
   if (platform === "win32") {
-    return path.join(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
+    return path.resolve(env.LOCALAPPDATA ?? path.join(homedir(), "AppData", "Local"), "bloopie");
   }
   if (platform === "darwin") {
     return path.join(homedir(), "Library", "Application Support", "bloopie");
   }
-  return path.join(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
+  return path.resolve(env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state"), "bloopie");
 }
 function isStringArray(value) {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -655,10 +676,18 @@ function appendActivity(list, message, level, at) {
   return [...list, { at, message, level }].slice(-MAX_ACTIVITY);
 }
 async function atomicWriteJson(filePath, data) {
+  await atomicWriteText(filePath, JSON.stringify(data, null, 2));
+}
+async function atomicWriteText(filePath, contents) {
   await mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 384, flag: "wx" });
-  await rename(tmp, filePath);
+  const tmp = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(tmp, contents, { mode: 384, flag: "wx" });
+  try {
+    await rename(tmp, filePath);
+  } catch (error) {
+    await unlink(tmp);
+    throw error;
+  }
 }
 async function loadDiskState(stateDir = getStateDir(), fallback = defaultPersistedState()) {
   try {
@@ -698,58 +727,150 @@ async function loadDiskSettings(stateDir = getStateDir()) {
     throw new Error("Invalid stored settings");
   return parseSettings(raw);
 }
+async function claimCronPoll(stateDir, now, intervalMinutes) {
+  const file = path.join(stateDir, "cron-last-poll.json");
+  const minute = Math.floor(now / 6e4);
+  try {
+    const previous = JSON.parse(await readFile(file, "utf8"));
+    if (typeof previous !== "number" || !Number.isSafeInteger(previous)) {
+      throw new Error("Invalid stored cron timestamp");
+    }
+    if (minute >= previous && minute - previous < intervalMinutes) return false;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+  await atomicWriteJson(file, minute);
+  return true;
+}
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var LEGACY_LOCK_GRACE_MS = 6e4;
+var errorCode = (error) => error.code;
+function isWindowsLockContention(error) {
+  return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(error) ?? "");
+}
+async function retryWindowsLockOperation(operation) {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (retries === 8 || !isWindowsLockContention(error)) throw error;
+      await sleep(10);
+    }
+  }
+}
+function ownerExited(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+  return false;
+}
+async function removeLockOwner(lockPath, owner) {
+  if (owner) {
+    await retryWindowsLockOperation(() => unlink(path.join(lockPath, owner))).catch((error) => {
+      if (errorCode(error) !== "ENOENT") throw error;
+    });
+  }
+  await retryWindowsLockOperation(async () => {
+    try {
+      await rmdir(lockPath);
+    } catch (error) {
+      if (isWindowsLockContention(error) && (await readdir(lockPath)).length > 0) return;
+      throw error;
+    }
+  }).catch((error) => {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(errorCode(error) ?? "")) throw error;
+  });
+}
+async function recoverDiskLock(lockPath) {
+  try {
+    const entries = await retryWindowsLockOperation(() => readdir(lockPath));
+    if (entries.length > 1) return false;
+    const match = entries[0]?.match(/^owner-(\d+)-[a-f0-9-]{36}$/);
+    if (entries.length && (!match || !ownerExited(Number(match[1])))) return false;
+    await removeLockOwner(lockPath, entries[0]);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+}
+async function recoverLegacyLock(lockPath) {
+  try {
+    const info = await lstat(lockPath);
+    if (!info.isFile()) return false;
+    const raw = await readFile(lockPath, "utf8");
+    try {
+      const owner = JSON.parse(raw);
+      if (!owner || typeof owner.token !== "string" || !ownerExited(owner.pid ?? 0)) return false;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      if (Date.now() - info.mtimeMs < LEGACY_LOCK_GRACE_MS) return false;
+    }
+    const current = await lstat(lockPath);
+    if (!current.isFile() || current.ino !== info.ino || current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs || current.size !== info.size)
+      return false;
+    await unlink(lockPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return true;
+    throw error;
+  }
+}
 async function withDiskLock(stateDir, fn, options = {}) {
   const timeoutMs = options.timeoutMs ?? 15e3;
   const pollMs = options.pollMs ?? 50;
   const lockPath = path.join(stateDir, "boop.lock");
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + timeoutMs;
+  const gate = `${lockPath}.d`;
+  const owner = `owner-${process.pid}-${randomUUID()}`;
+  const staging = `${gate}.${owner}.tmp`;
+  const deadline = performance.now() + timeoutMs;
+  const checkDeadline = () => {
+    if (performance.now() >= deadline) throw new Error(`Timed out waiting for lock: ${lockPath}`);
+  };
   await mkdir(stateDir, { recursive: true });
-  while (true) {
-    try {
-      const handle = await open(lockPath, "wx");
+  await mkdir(staging, { mode: 448 });
+  try {
+    await writeFile(path.join(staging, owner), JSON.stringify({ pid: process.pid, token: owner }), {
+      flag: "wx",
+      mode: 384
+    });
+    while (true) {
       try {
-        await handle.writeFile(JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8");
-      } finally {
-        await handle.close();
-      }
-      break;
-    } catch (err) {
-      const code = err.code;
-      if (code !== "EEXIST") throw err;
-      try {
-        const raw = await readFile(lockPath, "utf8");
-        const owner = raw.startsWith("{") && raw.endsWith("}") ? JSON.parse(raw) : null;
-        const pid = owner?.pid;
-        if (Number.isInteger(pid) && pid > 0 && pid <= 2147483647 && typeof owner.token === "string") {
-          try {
-            process.kill(pid, 0);
-          } catch (error) {
-            if (error.code === "ESRCH" && await readFile(lockPath, "utf8") === raw) {
-              await unlink(lockPath);
-              continue;
-            }
-          }
-        }
+        await rename(staging, gate);
+        break;
       } catch (error) {
-        if (error.code === "ENOENT") continue;
-        if (!(error instanceof SyntaxError)) throw error;
+        if (!["EEXIST", "ENOTEMPTY"].includes(errorCode(error) ?? "") && !isWindowsLockContention(error))
+          throw error;
+        checkDeadline();
+        if (!await recoverDiskLock(gate)) await sleep(pollMs);
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock: ${lockPath}`);
-      }
-      await sleep(pollMs);
     }
+  } catch (error) {
+    await removeLockOwner(staging, owner);
+    throw error;
   }
   try {
-    return await fn();
-  } finally {
-    try {
-      const raw = await readFile(lockPath, "utf8");
-      if (raw.includes(token)) await unlink(lockPath);
-    } catch {
+    while (true) {
+      try {
+        await link(path.join(gate, owner), lockPath);
+        break;
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        checkDeadline();
+        if (!await recoverLegacyLock(lockPath)) await sleep(pollMs);
+      }
     }
+    try {
+      return await fn();
+    } finally {
+      const raw = await readFile(lockPath, "utf8");
+      if (JSON.parse(raw)?.token === owner) await unlink(lockPath);
+    }
+  } finally {
+    await removeLockOwner(gate, owner);
   }
 }
 
@@ -1896,17 +2017,33 @@ var codex = createAdapter(
 var ADAPTERS = [antigravity, claude, codex];
 async function runCliBoop() {
   const dryRun = process.argv.includes("--dry-run");
+  const configArg = process.argv.find((arg) => arg.startsWith("--schedule-config="));
+  if (configArg) {
+    const environment = JSON.parse(
+      await readFile3(configArg.slice("--schedule-config=".length), "utf8")
+    );
+    for (const key of SCHEDULE_ENV_KEYS) {
+      const value = environment?.[key];
+      if (typeof value !== "string" || value.includes("\0") || (key === "BLOOPIE_STATE_DIR" || key === "ORCA_USER_DATA_PATH") && !isAbsolute(value)) {
+        throw new Error(`Invalid schedule configuration: ${key}`);
+      }
+      process.env[key] = value;
+    }
+  }
+  const cron = !dryRun && process.argv.includes("--cron");
   const stateDir = getStateDir();
   await withDiskLock(stateDir, async () => {
     const now = Date.now();
     const settings = await loadDiskSettings(stateDir);
-    const state = await loadDiskState(stateDir);
+    const loadedState = cron ? void 0 : await loadDiskState(stateDir);
     if (!settings.autoBoopEnabled) {
       return;
     }
     if (!isWithinActiveHours(now, settings.activeHoursStart, settings.activeHoursEnd)) {
       return;
     }
+    if (cron && !await claimCronPoll(stateDir, now, settings.pollIntervalMinutes)) return;
+    const state = loadedState ?? await loadDiskState(stateDir);
     let booped = 0;
     let failed = 0;
     for (const adapter of ADAPTERS) {

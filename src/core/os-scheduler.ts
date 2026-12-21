@@ -3,6 +3,8 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { getOrcaDataRoot } from "../providers/quota-store";
+import { atomicWriteJson, atomicWriteText, getStateDir, type SCHEDULE_ENV_KEYS } from "./state";
 
 const execFileAsync = promisify(execFile);
 
@@ -11,6 +13,7 @@ export const LEGACY_WINDOWS_TASK_NAME = "OrcaBoop";
 export const LAUNCHD_LABEL = "dev.orca.boop";
 export const CRON_MARKER = "# bloopie";
 export const LEGACY_CRON_MARKER = "# orca-boop";
+const WINDOWS_SCHEDULE_CONFIG = "windows-schedule.json";
 
 export type OsSyncOptions = {
   enabled: boolean;
@@ -19,6 +22,7 @@ export type OsSyncOptions = {
   scriptPath: string;
   nodePath?: string;
   logPath?: string;
+  stateDir?: string;
 };
 
 export type OsCommandRunner = (
@@ -114,24 +118,54 @@ export function buildCronLine(options: {
   scriptPath: string;
   logPath: string;
 }): string {
-  const interval = clampInterval(options.intervalMinutes);
+  clampInterval(options.intervalMinutes);
   assertSafePath(options.nodePath, "node");
   assertSafePath(options.scriptPath, "script");
   assertSafePath(options.logPath, "log");
-  return `${interval === 60 ? "0" : `*/${interval}`} * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
+  return `* * * * * ${posixQuote(options.nodePath)} ${posixQuote(options.scriptPath)} >> ${posixQuote(options.logPath)} 2>&1 ${CRON_MARKER}`;
+}
+
+function isBloopieCronLine(line: string): boolean {
+  return line.trimEnd().endsWith(CRON_MARKER) || line.trimEnd().endsWith(LEGACY_CRON_MARKER);
 }
 
 export function updateCrontab(existing: string, cronLine: string | null): string {
   const kept = existing
+    .replace(/\r?\n$/, "")
     .split(/\r?\n/)
-    .filter(
-      (line) =>
-        line.length > 0 &&
-        !line.trimEnd().endsWith(CRON_MARKER) &&
-        !line.trimEnd().endsWith(LEGACY_CRON_MARKER),
-    );
+    .filter((line) => !isBloopieCronLine(line));
+  if (!existing) kept.pop();
   if (cronLine) kept.push(cronLine);
   return kept.length > 0 ? `${kept.join("\n")}\n` : "";
+}
+
+function isMissingCrontab(error: unknown): boolean {
+  const { code, stderr } = error as { code?: number | string; stderr?: string };
+  if (code !== 1 || typeof stderr !== "string") return false;
+  return /^(?:no crontab for [^\r\n]+|crontab: can't open '[^'\r\n]+': No such file or directory)$/.test(
+    stderr.trim(),
+  );
+}
+
+function scheduleEnvironment(
+  stateDir: string,
+  platform: NodeJS.Platform,
+  home: string,
+): Record<(typeof SCHEDULE_ENV_KEYS)[number], string> {
+  const command = process.env.ORCA_CLI_COMMAND ?? "";
+  return {
+    BLOOPIE_STATE_DIR: stateDir,
+    ORCA_CLI_COMMAND:
+      command.includes(path.sep) || command.includes("/") ? path.resolve(command) : command,
+    ORCA_USER_DATA_PATH: path.resolve(
+      process.env.ORCA_USER_DATA_PATH || getOrcaDataRoot(platform, process.env, home),
+    ),
+    PATH: (process.env.PATH ?? "")
+      .split(path.delimiter)
+      .filter(Boolean)
+      .map((dir) => path.resolve(dir))
+      .join(path.delimiter),
+  };
 }
 
 export function buildLaunchdPlist(options: {
@@ -170,7 +204,10 @@ export function buildLaunchdPlist(options: {
   ].join("\n");
 }
 
-export function buildWindowsTaskArgs(options: OsSyncOptions): {
+export function buildWindowsTaskArgs(
+  options: OsSyncOptions,
+  configPath?: string,
+): {
   file: string;
   args: string[];
   env?: NodeJS.ProcessEnv;
@@ -185,42 +222,23 @@ export function buildWindowsTaskArgs(options: OsSyncOptions): {
   const nodePath = options.nodePath ?? process.execPath;
   assertSafePath(nodePath, "node");
   assertSafePath(options.scriptPath, "script");
-
-  if (options.wake) {
-    // Pass paths through env so no user data is interpolated into PowerShell code.
-    const script = [
-      "$ErrorActionPreference = 'Stop'",
-      "$action = New-ScheduledTaskAction -Execute $env:BLOOPIE_NODE -Argument ('\"' + $env:BLOOPIE_SCRIPT + '\"')",
-      "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:BLOOPIE_INTERVAL))",
-      "$settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable",
-      `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`,
-    ].join("; ");
-    return {
-      file: "powershell.exe",
-      args: ["-NoProfile", "-NonInteractive", "-Command", script],
-      env: {
-        ...process.env,
-        BLOOPIE_NODE: nodePath,
-        BLOOPIE_SCRIPT: options.scriptPath,
-        BLOOPIE_INTERVAL: String(interval),
-      },
-    };
-  }
-
+  if (configPath) assertSafePath(configPath, "schedule configuration");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$action = New-ScheduledTaskAction -Execute $env:BLOOPIE_NODE -Argument $env:BLOOPIE_ARGS",
+    "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:BLOOPIE_INTERVAL))",
+    `$settings = New-ScheduledTaskSettingsSet${options.wake ? " -WakeToRun -StartWhenAvailable" : ""}`,
+    `Register-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null`,
+  ].join("; ");
   return {
-    file: "schtasks",
-    args: [
-      "/Create",
-      "/F",
-      "/TN",
-      WINDOWS_TASK_NAME,
-      "/TR",
-      `"${nodePath}" "${options.scriptPath}"`,
-      "/SC",
-      "MINUTE",
-      "/MO",
-      String(interval),
-    ],
+    file: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-Command", script],
+    env: {
+      ...process.env,
+      BLOOPIE_NODE: nodePath,
+      BLOOPIE_ARGS: `"${options.scriptPath}"${configPath ? ` --schedule-config="${configPath}"` : ""}`,
+      BLOOPIE_INTERVAL: String(interval),
+    },
   };
 }
 
@@ -239,7 +257,7 @@ export async function syncOsSchedule(
       await mkdir(d, { recursive: true });
     });
   try {
-    const nodePath =
+    let nodePath =
       options.nodePath ??
       (options.enabled && process.versions.electron
         ? (
@@ -247,20 +265,9 @@ export async function syncOsSchedule(
               windowsHide: true,
               timeout: 5000,
             })
-          ).stdout.trim()
+          ).stdout.replace(/\r?\n$/, "")
         : process.execPath);
-    const logPath = options.logPath ?? path.join(path.dirname(options.scriptPath), "cli-boop.log");
-
-    if (platform === "win32") {
-      try {
-        await run("schtasks", ["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME]);
-      } catch {
-        // Legacy task may not exist.
-      }
-      const cmd = buildWindowsTaskArgs({ ...options, nodePath, logPath });
-      await run(cmd.file, cmd.args, cmd.env ? { env: cmd.env } : undefined);
-      return { ok: true };
-    }
+    let logPath = options.logPath ?? path.join(path.dirname(options.scriptPath), "cli-boop.log");
 
     if (platform === "darwin") {
       const agentsDir = path.join(home, "Library", "LaunchAgents");
@@ -293,43 +300,48 @@ export async function syncOsSchedule(
       return { ok: true };
     }
 
-    // Linux crontab.
+    const stateDir = path.resolve(options.stateDir ?? getStateDir(process.env, platform));
+    if (options.enabled) {
+      assertSafePath(nodePath, "node");
+      assertSafePath(options.scriptPath, "script");
+      assertSafePath(logPath, "log");
+    }
+    const scriptPath = path.resolve(options.scriptPath);
+    nodePath = path.resolve(nodePath);
+    logPath = path.resolve(logPath);
+
+    if (platform === "win32") {
+      const configPath = path.join(stateDir, WINDOWS_SCHEDULE_CONFIG);
+      const cmd = buildWindowsTaskArgs({ ...options, nodePath, scriptPath }, configPath);
+      if (options.enabled) {
+        await atomicWriteJson(configPath, scheduleEnvironment(stateDir, platform, home));
+        await run(cmd.file, cmd.args, cmd.env ? { env: cmd.env } : undefined);
+      }
+      try {
+        await run("schtasks", ["/Delete", "/F", "/TN", LEGACY_WINDOWS_TASK_NAME]);
+      } catch {
+        // Legacy task may not exist.
+      }
+      if (!options.enabled) {
+        await run(cmd.file, cmd.args);
+        await removeFile(configPath).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        });
+      }
+      return { ok: true };
+    }
+
     let existing = "";
     try {
       existing = await run("crontab", ["-l"], { env: { ...process.env, LC_ALL: "C" } });
     } catch (error) {
-      if (!/no crontab for /i.test(String(error))) throw error;
+      if (!isMissingCrontab(error)) throw error;
     }
-    const launcher = path.join(path.dirname(logPath), "cron-launch.sh");
+    const launcher = path.join(path.dirname(logPath), "cron-poll.sh");
     let line: string | null = null;
     if (options.enabled) {
-      for (const [label, value] of Object.entries({
-        node: nodePath,
-        script: options.scriptPath,
-        log: logPath,
-      }))
-        assertSafePath(value, label);
-      const environment = [
-        "PATH",
-        "ORCA_USER_DATA_PATH",
-        "ORCA_BOOP_STATE_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_STATE_HOME",
-      ].flatMap((name) => {
-        const value = process.env[name];
-        if (!value) return [];
-        assertSafePath(value, name);
-        return [`export ${name}=${shellQuote(value)}`];
-      });
-      await ensureDir(path.dirname(launcher));
-      await writeText(
-        launcher,
-        [
-          "#!/bin/sh",
-          ...environment,
-          `exec ${shellQuote(nodePath)} ${shellQuote(options.scriptPath)}`,
-          "",
-        ].join("\n"),
+      const environment = Object.entries(scheduleEnvironment(stateDir, platform, home)).map(
+        ([name, value]) => `export ${name}=${shellQuote(value)}`,
       );
       line = buildCronLine({
         intervalMinutes: options.intervalMinutes,
@@ -337,12 +349,22 @@ export async function syncOsSchedule(
         scriptPath: launcher,
         logPath,
       });
+      await ensureDir(path.dirname(launcher));
+      await (deps.writeText ?? atomicWriteText)(
+        launcher,
+        [
+          "#!/bin/sh",
+          ...environment,
+          `exec ${shellQuote(nodePath)} ${shellQuote(scriptPath)} --cron`,
+          "",
+        ].join("\n"),
+      );
     }
     const updated = updateCrontab(existing, line);
-    await run("crontab", ["-"], { input: updated });
-    if (!options.enabled) {
+    if (updated !== existing) await run("crontab", ["-"], { input: updated });
+    for (const file of options.enabled ? ["cron-launch.sh"] : ["cron-launch.sh", "cron-poll.sh"]) {
       try {
-        await removeFile(launcher);
+        await removeFile(path.join(path.dirname(logPath), file));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
@@ -370,7 +392,7 @@ export async function isOsScheduleEnabled(deps: OsSchedulerDeps = {}): Promise<b
       return text.includes(LAUNCHD_LABEL);
     }
     const crontab = await run("crontab", ["-l"]);
-    return crontab.split(/\r?\n/).some((line) => line.trimEnd().endsWith(CRON_MARKER));
+    return crontab.split(/\r?\n/).some(isBloopieCronLine);
   } catch {
     return false;
   }
