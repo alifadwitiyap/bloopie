@@ -2,6 +2,29 @@
 import { readFile as readFile3 } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
+// src/shared/protocol.ts
+var WEEKLY_READING_MAX_AGE_MS = 60 * 60 * 1e3;
+var accountKey = (a) => `${a.provider}:${a.accountId}`;
+var statuses = [
+  "idle",
+  "urgent",
+  "shared",
+  "weekly-low",
+  "active",
+  "needs_check",
+  "limit"
+];
+var groups = ["none", "provider", "model", "tier", "ownership"];
+var sorts = ["priority", "fiveHour", "weekly", "effective"];
+var defaultView = {
+  providers: [],
+  model: "",
+  statuses: [],
+  search: "",
+  groupBy: "none",
+  sortBy: "priority"
+};
+
 // src/core/guard.ts
 var IDLE_RESET_THRESHOLD_MS = 299 * 6e4;
 var WEEKLY_URGENT_MS = 24 * 60 * 6e4;
@@ -17,6 +40,12 @@ function isReadableQuota(account) {
     return true;
   }
   return parseMs(account.fiveHourResetsAt) !== null;
+}
+function isFreshWeeklyQuota(account, now) {
+  if (account.weeklyRemainingPercent === null) return account.weeklyReadAt === void 0;
+  if (!account.weeklyReadAt) return true;
+  const readAt = Date.parse(account.weeklyReadAt);
+  return Number.isFinite(readAt) && now - readAt <= WEEKLY_READING_MAX_AGE_MS;
 }
 function isUnstarted(account, now) {
   const resetsAtMs = parseMs(account.fiveHourResetsAt);
@@ -54,6 +83,9 @@ function shouldBoop(account, settings, now, options = {}) {
   const cooldownMs = settings.cooldownMinutes * 6e4;
   if (!idle) {
     return { eligible: false, reason: "not_idle", cycleKey };
+  }
+  if (!isFreshWeeklyQuota(account, now)) {
+    return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
   if (account.needsCheck || record?.needsCheck) {
     return { eligible: false, reason: "needs_check", cycleKey };
@@ -144,29 +176,6 @@ function isWithinActiveHours(now, start, end) {
   }
   return current >= startMin || current <= endMin;
 }
-
-// src/shared/protocol.ts
-var WEEKLY_READING_MAX_AGE_MS = 60 * 60 * 1e3;
-var accountKey = (a) => `${a.provider}:${a.accountId}`;
-var statuses = [
-  "idle",
-  "urgent",
-  "shared",
-  "weekly-low",
-  "active",
-  "needs_check",
-  "limit"
-];
-var groups = ["none", "provider", "model", "tier", "ownership"];
-var sorts = ["priority", "fiveHour", "weekly", "effective"];
-var defaultView = {
-  providers: [],
-  model: "",
-  statuses: [],
-  search: "",
-  groupBy: "none",
-  sortBy: "priority"
-};
 
 // src/core/priority.ts
 function finiteOrNull(value) {

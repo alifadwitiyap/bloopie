@@ -64,6 +64,33 @@ test("automatic switching uses a low-quota fallback when no healthier account ex
   );
 });
 
+test("automatic switching rejects stale weekly targets when a fresh candidate exists", () => {
+  const current = account({
+    accountId: "current",
+    isActiveInOrca: true,
+    fiveHourUsedPercent: 99,
+  });
+  const stale = account({
+    accountId: "stale",
+    fiveHourRemainingPercent: 95,
+    weeklyReadAt: at(-61),
+  });
+  const fresh = account({
+    accountId: "fresh",
+    fiveHourRemainingPercent: 50,
+    weeklyReadAt: at(-10),
+  });
+  const result = evaluateAutoSwitch({
+    provider: "claude",
+    accounts: [current, stale, fresh],
+    settings: { ...defaults, autoSwitchEnabled: true },
+    now,
+    providerActive: false,
+  });
+  assert.equal(result.to?.accountId, "fresh");
+  assert.equal(result.reason, "active_threshold_reached");
+});
+
 test("unknown current account switches to an eligible candidate", () => {
   const result = evaluateAutoSwitch({
     provider: "claude",

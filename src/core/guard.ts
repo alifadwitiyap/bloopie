@@ -1,4 +1,5 @@
 import type { Account } from "../shared/protocol";
+import { WEEKLY_READING_MAX_AGE_MS } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
 
 export const IDLE_RESET_THRESHOLD_MS = 299 * 60_000;
@@ -60,6 +61,14 @@ export function isReadableQuota(
   return parseMs(account.fiveHourResetsAt) !== null;
 }
 
+function isFreshWeeklyQuota(account: Account, now: number): boolean {
+  // Older snapshots have no source timestamp. Preserve their existing guards below.
+  if (account.weeklyRemainingPercent === null) return account.weeklyReadAt === undefined;
+  if (!account.weeklyReadAt) return true;
+  const readAt = Date.parse(account.weeklyReadAt);
+  return Number.isFinite(readAt) && now - readAt <= WEEKLY_READING_MAX_AGE_MS;
+}
+
 export function isUnstarted(
   account: Pick<Account, "provider" | "fiveHourUsedPercent" | "fiveHourResetsAt">,
   now: number,
@@ -118,6 +127,9 @@ export function shouldBoop(
 
   if (!idle) {
     return { eligible: false, reason: "not_idle", cycleKey };
+  }
+  if (!isFreshWeeklyQuota(account, now)) {
+    return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
   if (account.needsCheck || record?.needsCheck) {
     return { eligible: false, reason: "needs_check", cycleKey };

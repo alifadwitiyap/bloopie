@@ -2,6 +2,29 @@
 import path6 from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/shared/protocol.ts
+var WEEKLY_READING_MAX_AGE_MS = 60 * 60 * 1e3;
+var accountKey = (a) => `${a.provider}:${a.accountId}`;
+var statuses = [
+  "idle",
+  "urgent",
+  "shared",
+  "weekly-low",
+  "active",
+  "needs_check",
+  "limit"
+];
+var groups = ["none", "provider", "model", "tier", "ownership"];
+var sorts = ["priority", "fiveHour", "weekly", "effective"];
+var defaultView = {
+  providers: [],
+  model: "",
+  statuses: [],
+  search: "",
+  groupBy: "none",
+  sortBy: "priority"
+};
+
 // src/core/guard.ts
 var IDLE_RESET_THRESHOLD_MS = 299 * 6e4;
 var WEEKLY_URGENT_MS = 24 * 60 * 6e4;
@@ -17,6 +40,12 @@ function isReadableQuota(account) {
     return true;
   }
   return parseMs(account.fiveHourResetsAt) !== null;
+}
+function isFreshWeeklyQuota(account, now) {
+  if (account.weeklyRemainingPercent === null) return account.weeklyReadAt === void 0;
+  if (!account.weeklyReadAt) return true;
+  const readAt = Date.parse(account.weeklyReadAt);
+  return Number.isFinite(readAt) && now - readAt <= WEEKLY_READING_MAX_AGE_MS;
 }
 function isUnstarted(account, now) {
   const resetsAtMs = parseMs(account.fiveHourResetsAt);
@@ -54,6 +83,9 @@ function shouldBoop(account, settings, now, options = {}) {
   const cooldownMs = settings.cooldownMinutes * 6e4;
   if (!idle) {
     return { eligible: false, reason: "not_idle", cycleKey };
+  }
+  if (!isFreshWeeklyQuota(account, now)) {
+    return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
   if (account.needsCheck || record?.needsCheck) {
     return { eligible: false, reason: "needs_check", cycleKey };
@@ -144,29 +176,6 @@ function isWithinActiveHours(now, start, end) {
   }
   return current >= startMin || current <= endMin;
 }
-
-// src/shared/protocol.ts
-var WEEKLY_READING_MAX_AGE_MS = 60 * 60 * 1e3;
-var accountKey = (a) => `${a.provider}:${a.accountId}`;
-var statuses = [
-  "idle",
-  "urgent",
-  "shared",
-  "weekly-low",
-  "active",
-  "needs_check",
-  "limit"
-];
-var groups = ["none", "provider", "model", "tier", "ownership"];
-var sorts = ["priority", "fiveHour", "weekly", "effective"];
-var defaultView = {
-  providers: [],
-  model: "",
-  statuses: [],
-  search: "",
-  groupBy: "none",
-  sortBy: "priority"
-};
 
 // src/core/priority.ts
 var LOW_QUOTA_PERCENT = 20;
@@ -315,6 +324,7 @@ var EXPIRING_FIVE_HOUR_MS = 30 * 6e4;
 var EXPIRING_FIVE_HOUR_MIN_REMAINING_PERCENT = 25;
 var EXPIRING_WEEKLY_MS = 6 * 36e5;
 var EXPIRING_WEEKLY_MIN_REMAINING_PERCENT = 30;
+var SHARED_WEEKLY_LAST_RESORT_PERCENT = 5;
 function usedFromRemaining(remaining) {
   if (remaining === null || !Number.isFinite(remaining)) return null;
   return Math.max(0, Math.min(100, 100 - remaining));
@@ -373,6 +383,9 @@ function classifyBucket(account, settings, now) {
   const { fiveHourRemainingPercent, weeklyRemainingPercent, effectiveRemainingPercent } = account;
   if (account.readError || account.status !== "active" || account.staleReset || hasExpiredReset(account, now) || fiveHourRemainingPercent === 0 || weeklyRemainingPercent === 0) {
     return "ineligible";
+  }
+  if (account.isShared && weeklyRemainingPercent !== null && weeklyRemainingPercent < SHARED_WEEKLY_LAST_RESORT_PERCENT) {
+    return effectiveRemainingPercent !== null && effectiveRemainingPercent > 0 ? "low_quota_fallback" : "ineligible";
   }
   if ((fiveHourRemainingPercent === null || fiveHourRemainingPercent > 0) && (weeklyRemainingPercent === null || weeklyRemainingPercent > 0) && expiringReset(account, now) !== null) {
     return "expiring_high_value";
@@ -2640,16 +2653,29 @@ function usedPercent(used, remaining) {
   }
   return null;
 }
+function hasFreshWeeklyQuota(account, now, requireTimestamp) {
+  if (account.weeklyRemainingPercent === null) return false;
+  if (!account.weeklyReadAt) return !requireTimestamp;
+  const readAt = Date.parse(account.weeklyReadAt);
+  return Number.isFinite(readAt) && now - readAt <= WEEKLY_READING_MAX_AGE_MS;
+}
 function evaluateAutoSwitch(input, selection) {
   if (!input.settings.autoSwitchEnabled) {
     return { shouldSwitch: false, reason: "disabled" };
   }
-  const { best, active: current } = selection ?? selectBestAccount(
+  const selected = selection ?? selectBestAccount(
     input.accounts.filter((account) => account.provider === input.provider),
     input.settings,
     input.now,
     { projectConfiguredModel: true }
   );
+  const requireWeeklyTimestamp = input.accounts.some(
+    (account) => account.weeklyReadAt !== void 0
+  );
+  const best = selected.candidates.find(
+    (candidate) => candidate.bucket !== "ineligible" && hasFreshWeeklyQuota(candidate, input.now, requireWeeklyTimestamp)
+  ) ?? selected.best;
+  const current = selected.active;
   if (!best) {
     return { shouldSwitch: false, reason: "no_best" };
   }

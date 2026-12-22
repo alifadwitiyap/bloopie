@@ -194,6 +194,12 @@ test("weekly pace guard applies only before the three-day boundary", () => {
   );
 });
 
+test("automatic boop rejects stale weekly readings while force remains available", () => {
+  const idle = account({ fiveHourUsedPercent: 0, weeklyReadAt: at(-61) });
+  assert.equal(shouldBoop(idle, defaults, now).reason, "unreadable_quota");
+  assert.equal(shouldBoop(idle, defaults, now, { force: true }).reason, "forced");
+});
+
 test("unknown and nonisolated sessions fail closed even when forced", () => {
   const idle = account({ fiveHourUsedPercent: 0 });
   for (const options of [

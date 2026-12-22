@@ -1,6 +1,7 @@
 import { runCli } from "../providers/orca-cli";
 import type { ProviderAdapter } from "../providers/types";
 import type { Account } from "../shared/protocol";
+import { WEEKLY_READING_MAX_AGE_MS } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
 import {
   BUCKET_ORDER,
@@ -43,6 +44,17 @@ function usedPercent(used: number | null, remaining: number | null): number | nu
   return null;
 }
 
+function hasFreshWeeklyQuota(
+  account: Pick<Account, "weeklyRemainingPercent" | "weeklyReadAt">,
+  now: number,
+  requireTimestamp: boolean,
+): boolean {
+  if (account.weeklyRemainingPercent === null) return false;
+  if (!account.weeklyReadAt) return !requireTimestamp;
+  const readAt = Date.parse(account.weeklyReadAt);
+  return Number.isFinite(readAt) && now - readAt <= WEEKLY_READING_MAX_AGE_MS;
+}
+
 export function evaluateAutoSwitch(
   input: AutoSwitchInput,
   selection?: SelectionResult,
@@ -50,7 +62,7 @@ export function evaluateAutoSwitch(
   if (!input.settings.autoSwitchEnabled) {
     return { shouldSwitch: false, reason: "disabled" };
   }
-  const { best, active: current } =
+  const selected =
     selection ??
     selectBestAccount(
       input.accounts.filter((account) => account.provider === input.provider),
@@ -58,6 +70,16 @@ export function evaluateAutoSwitch(
       input.now,
       { projectConfiguredModel: true },
     );
+  const requireWeeklyTimestamp = input.accounts.some(
+    (account) => account.weeklyReadAt !== undefined,
+  );
+  const best =
+    selected.candidates.find(
+      (candidate) =>
+        candidate.bucket !== "ineligible" &&
+        hasFreshWeeklyQuota(candidate, input.now, requireWeeklyTimestamp),
+    ) ?? selected.best;
+  const current = selected.active;
   if (!best) {
     return { shouldSwitch: false, reason: "no_best" };
   }

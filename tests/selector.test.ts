@@ -83,3 +83,51 @@ test("configured model pool overrides aggregate quota", () => {
   assert.equal(result.best?.accountId, "other");
   assert.equal(result.candidates.find((a) => a.accountId === "pool")?.bucket, "ineligible");
 });
+
+test("shared weekly quota below 5% is a last-resort backup", () => {
+  const result = selectBestAccount(
+    [
+      account({
+        accountId: "shared-low-weekly",
+        isShared: true,
+        fiveHourRemainingPercent: 80,
+        fiveHourResetsAt: at(10),
+        weeklyRemainingPercent: 4,
+      }),
+      account({ accountId: "personal" }),
+    ],
+    defaults,
+    now,
+  );
+
+  assert.equal(result.best?.accountId, "personal");
+  assert.equal(
+    result.candidates.find((a) => a.accountId === "shared-low-weekly")?.bucket,
+    "low_quota_fallback",
+  );
+});
+
+test("shared weekly quota at exactly 5% keeps normal Shared priority", () => {
+  const result = selectBestAccount(
+    [account({ accountId: "shared-boundary", isShared: true, weeklyRemainingPercent: 5 })],
+    defaults,
+    now,
+  );
+
+  assert.equal(result.best?.accountId, "shared-boundary");
+  assert.equal(result.candidates[0].bucket, "shared_healthy");
+});
+
+test("weekly-zero accounts are never eligible", () => {
+  const result = selectBestAccount(
+    [
+      account({ accountId: "weekly-zero", weeklyRemainingPercent: 0 }),
+      account({ accountId: "available" }),
+    ],
+    defaults,
+    now,
+  );
+
+  assert.equal(result.best?.accountId, "available");
+  assert.equal(result.candidates.find((a) => a.accountId === "weekly-zero")?.bucket, "ineligible");
+});

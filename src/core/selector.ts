@@ -47,6 +47,7 @@ const EXPIRING_FIVE_HOUR_MS = 30 * 60_000;
 const EXPIRING_FIVE_HOUR_MIN_REMAINING_PERCENT = 25;
 const EXPIRING_WEEKLY_MS = 6 * 3_600_000;
 const EXPIRING_WEEKLY_MIN_REMAINING_PERCENT = 30;
+const SHARED_WEEKLY_LAST_RESORT_PERCENT = 5;
 
 function usedFromRemaining(remaining: number | null): number | null {
   if (remaining === null || !Number.isFinite(remaining)) return null;
@@ -130,6 +131,15 @@ export function classifyBucket(account: Ranked, settings: Settings, now: number)
     weeklyRemainingPercent === 0
   ) {
     return "ineligible";
+  }
+  if (
+    account.isShared &&
+    weeklyRemainingPercent !== null &&
+    weeklyRemainingPercent < SHARED_WEEKLY_LAST_RESORT_PERCENT
+  ) {
+    return effectiveRemainingPercent !== null && effectiveRemainingPercent > 0
+      ? "low_quota_fallback"
+      : "ineligible";
   }
   if (
     (fiveHourRemainingPercent === null || fiveHourRemainingPercent > 0) &&
