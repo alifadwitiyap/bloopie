@@ -319,15 +319,21 @@ export async function resolveExecutable(command: string): Promise<string | null>
 async function resolveOrcaExecutable(): Promise<string | null> {
   const configured = process.env.ORCA_CLI_COMMAND;
   if (configured) {
-    const executable = await resolveExecutable(configured);
-    if (executable) return executable;
+    const isLinuxShim =
+      process.platform === "linux" &&
+      path.basename(configured) === "orca" &&
+      path.basename(path.dirname(configured)) === "linux-orca-cli-shim";
+    if (!isLinuxShim) {
+      const executable = await resolveExecutable(configured);
+      if (executable) return executable;
+    }
   }
   if (process.platform === "linux") {
     // The desktop worker does not inherit the terminal shim. /usr/bin/orca is GNOME's screen reader.
     for (const candidate of [
+      path.join(os.homedir(), ".local", "bin", "orca-ide"),
       "orca-ide",
       path.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca"),
-      path.join(os.homedir(), ".local", "bin", "orca-ide"),
     ]) {
       const executable = await resolveExecutable(candidate);
       if (executable) return executable;
@@ -374,19 +380,24 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
   const invocation = await resolveCliInvocation(command);
   if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
   const { executable, prefix } = invocation;
+  const childEnv =
+    command === "orca"
+      ? { ...process.env, ...options.env, ORCA_CLI_COMMAND: undefined, ORCA_CLI_HANDOFF: undefined }
+      : options.env;
   return new Promise<{ ok: boolean; stdout: string; error?: string }>((resolve) => {
     const child = execFile(
       executable,
       [...prefix, ...args],
       {
         ...options,
+        ...(childEnv ? { env: childEnv } : {}),
         timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
         killSignal: "SIGKILL",
         windowsHide: true,
         maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf8",
       },
-      (error, stdout) =>
+      (error, stdout, stderr) =>
         resolve(
           error
             ? {
@@ -394,7 +405,9 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
                 stdout: "",
                 error: error.killed
                   ? `${command} timed out`
-                  : `${command} failed (${error.code ?? "unknown"})`,
+                  : `${command} failed (${error.code ?? "unknown"})${
+                      stderr?.trim() ? `: ${stderr.trim().slice(0, 400)}` : ""
+                    }`,
               }
             : { ok: true, stdout },
         ),

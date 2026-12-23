@@ -1530,14 +1530,17 @@ async function resolveExecutable(command) {
 async function resolveOrcaExecutable() {
   const configured = process.env.ORCA_CLI_COMMAND;
   if (configured) {
-    const executable = await resolveExecutable(configured);
-    if (executable) return executable;
+    const isLinuxShim = process.platform === "linux" && path3.basename(configured) === "orca" && path3.basename(path3.dirname(configured)) === "linux-orca-cli-shim";
+    if (!isLinuxShim) {
+      const executable = await resolveExecutable(configured);
+      if (executable) return executable;
+    }
   }
   if (process.platform === "linux") {
     for (const candidate of [
+      path3.join(os2.homedir(), ".local", "bin", "orca-ide"),
       "orca-ide",
-      path3.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca"),
-      path3.join(os2.homedir(), ".local", "bin", "orca-ide")
+      path3.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca")
     ]) {
       const executable = await resolveExecutable(candidate);
       if (executable) return executable;
@@ -1570,23 +1573,25 @@ async function runCli(command, args, options = {}) {
   const invocation = await resolveCliInvocation(command);
   if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
   const { executable, prefix } = invocation;
+  const childEnv = command === "orca" ? { ...process.env, ...options.env, ORCA_CLI_COMMAND: void 0, ORCA_CLI_HANDOFF: void 0 } : options.env;
   return new Promise((resolve) => {
     const child = execFile(
       executable,
       [...prefix, ...args],
       {
         ...options,
+        ...childEnv ? { env: childEnv } : {},
         timeout: options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
         killSignal: "SIGKILL",
         windowsHide: true,
         maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf8"
       },
-      (error, stdout) => resolve(
+      (error, stdout, stderr) => resolve(
         error ? {
           ok: false,
           stdout: "",
-          error: error.killed ? `${command} timed out` : `${command} failed (${error.code ?? "unknown"})`
+          error: error.killed ? `${command} timed out` : `${command} failed (${error.code ?? "unknown"})${stderr?.trim() ? `: ${stderr.trim().slice(0, 400)}` : ""}`
         } : { ok: true, stdout }
       )
     );
