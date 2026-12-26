@@ -294,6 +294,13 @@ export function SettingsDrawer({
   };
 
   const validateAndSave = async () => {
+    const interval = draft.antigravityStealthRefreshIntervalMinutes;
+    if (!Number.isInteger(interval) || interval < 10 || interval > 120) {
+      setValidationError(
+        "Enter a whole number between 10 and 120 for the Antigravity refresh interval.",
+      );
+      return;
+    }
     const nextProviderStrategies: Settings["providerStrategies"] = {};
     for (const provider of providers) {
       const hasExplicit = Object.hasOwn(draft.providerStrategies, provider);
@@ -401,6 +408,51 @@ export function SettingsDrawer({
               class="size-4 shrink-0 accent-brand"
             />
           </label>
+
+          <div class="space-y-2.5 border-t border-line pt-2.5">
+            <label class="flex items-center justify-between gap-2 text-[12px] text-ink">
+              <span>Antigravity Stealth Auto-Refresh</span>
+              <input
+                type="checkbox"
+                checked={draft.antigravityStealthRefreshEnabled}
+                onChange={(e) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    antigravityStealthRefreshEnabled: e.currentTarget.checked,
+                  }))
+                }
+                class="size-4 shrink-0 accent-brand"
+              />
+            </label>
+            <div>
+              <label
+                htmlFor="set-stealth-interval"
+                class="mb-1 block text-[12px] font-medium text-ink-muted"
+              >
+                Antigravity refresh interval (min)
+              </label>
+              <input
+                id="set-stealth-interval"
+                aria-describedby="stealth-hint"
+                type="number"
+                min={10}
+                max={120}
+                step={1}
+                value={draft.antigravityStealthRefreshIntervalMinutes || ""}
+                onInput={(e) => {
+                  const interval = Number(e.currentTarget.value);
+                  setDraft((prev) => ({
+                    ...prev,
+                    antigravityStealthRefreshIntervalMinutes: interval,
+                  }));
+                }}
+                class="tabular-nums w-full rounded-[10px] border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink"
+              />
+            </div>
+          </div>
+          <p id="stealth-hint" class="text-[11px] text-ink-muted">
+            10–120 min (default 20). Refreshes vary during active hours to reduce rate limits.
+          </p>
 
           <div class="grid grid-cols-2 gap-2.5">
             <div class="min-w-0">

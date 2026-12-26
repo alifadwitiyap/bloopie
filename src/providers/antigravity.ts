@@ -152,7 +152,8 @@ export function parseAntigravityUsageJson(
   rawJson: string,
   nowMs: number = Date.now(),
 ): Record<string, UsageReadingTuple> | null {
-  const observedSeconds = Math.floor(nowMs / 1000);
+  // A post-Boop reading can arrive in the same second as its preflight.
+  const observedSeconds = nowMs / 1000;
   if (!Number.isFinite(observedSeconds) || observedSeconds <= 0) return null;
 
   let parsed: unknown;
@@ -198,9 +199,11 @@ export async function readAntigravityQuota(
   account: Pick<AccountQuotaSnapshot, "accountId" | "email" | "isActiveInOrca">,
   {
     fetchAccountList = fetchOrcaAccountList,
-    readUsage = () => withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd })),
+    signal,
+    readUsage = () => withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd, signal })),
   }: {
     fetchAccountList?: typeof fetchOrcaAccountList;
+    signal?: AbortSignal;
     readUsage?: () => ReturnType<typeof runCli>;
   } = {},
 ): Promise<Record<string, UsageReadingTuple> | null> {
@@ -213,7 +216,9 @@ export async function readAntigravityQuota(
 
   const parsed: Record<string, UsageReadingTuple> = {};
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) return null;
     const usageResult = await readUsage();
+    if (signal?.aborted) return null;
     const reading = usageResult.ok ? parseAntigravityUsageJson(usageResult.stdout) : null;
 
     // The identity check must spawn after this usage attempt, including on retry.

@@ -32,6 +32,13 @@ export const SCHEDULE_ENV_KEYS = [
   "PATH",
 ] as const;
 
+export type PendingStealthRestore = {
+  provider: "antigravity";
+  originAccountId: string;
+  targetAccountId: string;
+  startedAt: number;
+};
+
 export type PersistedState = {
   isolatedAccounts: string[];
   meta: Record<string, AccountMeta>;
@@ -40,6 +47,7 @@ export type PersistedState = {
   activity: Activity[];
   osScheduled: boolean;
   lastCheckAt: number;
+  pendingStealthRestore?: PendingStealthRestore;
 };
 
 export function defaultPersistedState(): PersistedState {
@@ -159,7 +167,26 @@ export function sanitizePersistedState(raw: unknown): PersistedState {
     osScheduled: Boolean(obj.osScheduled),
     lastCheckAt:
       typeof obj.lastCheckAt === "number" && Number.isFinite(obj.lastCheckAt) ? obj.lastCheckAt : 0,
+    ...sanitizeStealthRestore(obj.pendingStealthRestore),
   };
+}
+
+function sanitizeStealthRestore(raw: unknown): Pick<PersistedState, "pendingStealthRestore"> {
+  if (!raw || typeof raw !== "object") return {};
+  const { provider, originAccountId, targetAccountId, startedAt } = raw as Record<string, unknown>;
+  if (
+    provider !== "antigravity" ||
+    typeof originAccountId !== "string" ||
+    !originAccountId.trim() ||
+    typeof targetAccountId !== "string" ||
+    !targetAccountId.trim() ||
+    originAccountId === targetAccountId ||
+    typeof startedAt !== "number" ||
+    !Number.isSafeInteger(startedAt) ||
+    startedAt < 0
+  )
+    return {};
+  return { pendingStealthRestore: { provider, originAccountId, targetAccountId, startedAt } };
 }
 
 export function appendActivity(

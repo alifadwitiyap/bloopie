@@ -9,6 +9,7 @@ export interface HeroEntry {
   king?: Ranked;
   next?: Ranked;
   readyCount: number;
+  readyToUseCount: number;
   sleepyCount: number;
 }
 export interface ProviderTabsProps {
@@ -25,47 +26,66 @@ export function ProviderTabs({
 }: ProviderTabsProps) {
   if (!heroes.length) return null;
   const all = providerFilter === "";
+  const tabClass =
+    "inline-flex min-h-[44px]! shrink-0 items-center justify-center gap-2 rounded-xl border px-2.5";
+  const tabTone = (selected: boolean) =>
+    selected
+      ? "border-brand bg-brand-soft text-brand"
+      : "border-line bg-surface-card text-ink-muted hover:border-brand/50 hover:text-ink";
   return (
-    <fieldset
-      aria-label="Filter by provider"
-      class="m-0 flex flex-wrap items-center gap-[6px] border-0 p-0"
-    >
-      <button
-        type="button"
-        aria-pressed={all}
-        onClick={() => onProvider("")}
-        class={`boop-press inline-flex min-h-[34px] items-center rounded-full border px-[11px] text-[12px] font-semibold ${all ? "border-brand bg-brand-soft text-brand" : "border-line bg-surface-card text-ink-muted hover:text-ink"}`}
-      >
-        All
-      </button>
-      {heroes.map((entry) => {
-        const selected = !all && entry.provider === providerFilter;
-        const better = Boolean(
-          !refreshing &&
-            entry.king &&
-            (!entry.active || accountKey(entry.king) !== accountKey(entry.active)),
-        );
-        const label = providerDisplayName(entry.provider);
-        return (
-          <button
-            key={entry.provider}
-            type="button"
-            aria-pressed={selected}
-            aria-label={`${label}${better ? " (better pick available)" : ""}`}
-            title={label}
-            onClick={() => onProvider(selected ? "" : entry.provider)}
-            class={`boop-press relative inline-flex h-[36px] min-w-[36px] items-center justify-center rounded-full border px-[8px] ${selected ? "border-brand bg-brand-soft" : "border-line bg-surface-card hover:border-brand/50"}`}
-          >
-            <ProviderIcon provider={entry.provider} />
-            {better ? (
+    <fieldset aria-label="Filter by provider" class="m-0 min-w-0 border-0 p-0">
+      <legend class="mb-1.5 px-0 text-[12px] font-semibold text-ink-muted">Ready to use</legend>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-pressed={all}
+          onClick={() => onProvider("")}
+          class={`${tabClass} min-w-[44px] text-[12px] font-semibold ${tabTone(all)}`}
+        >
+          All
+        </button>
+        {heroes.map((entry) => {
+          const selected = entry.provider === providerFilter;
+          const better = Boolean(
+            !refreshing &&
+              entry.king &&
+              (!entry.active || accountKey(entry.king) !== accountKey(entry.active)),
+          );
+          const label = providerDisplayName(entry.provider);
+          const readiness = `${label}: ${entry.readyToUseCount} ready to use`;
+          return (
+            <button
+              key={entry.provider}
+              type="button"
+              aria-pressed={selected}
+              aria-label={readiness + (better ? " (better pick available)" : "")}
+              title={`${readiness} · Weekly and 5h quota above 20%`}
+              onClick={() => onProvider(selected ? "" : entry.provider)}
+              class={`${tabClass} ${tabTone(selected)}`}
+            >
               <span
                 aria-hidden="true"
-                class="absolute right-[2px] top-[2px] h-[7px] w-[7px] rounded-full bg-gold"
-              />
-            ) : null}
-          </button>
-        );
-      })}
+                class="relative inline-flex size-5 shrink-0 items-center justify-center [&_img]:size-5 [&_svg]:size-5 [&>[role=img]]:size-5"
+              >
+                <ProviderIcon provider={entry.provider} />
+                {better ? (
+                  <span class="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-gold" />
+                ) : null}
+              </span>
+              <span
+                class={
+                  "min-w-[22px] rounded-md px-1 py-0.5 text-center text-[13px] font-semibold tabular-nums " +
+                  (entry.readyToUseCount > 0
+                    ? "bg-brand-soft text-brand"
+                    : "bg-surface text-ink-muted")
+                }
+              >
+                {entry.readyToUseCount}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </fieldset>
   );
 }

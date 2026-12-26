@@ -6,12 +6,14 @@ import {
   ChevronRight,
   Clock,
   Cpu,
+  LoaderCircle,
   Pencil,
   RotateCcw,
   Tag,
   Users,
 } from "lucide-preact";
-import { useState } from "preact/hooks";
+import { createContext } from "preact";
+import { useContext, useState } from "preact/hooks";
 import { isReadableQuota, isUnstarted } from "../../core/guard";
 import { LOW_QUOTA_PERCENT } from "../../core/priority";
 import {
@@ -33,6 +35,8 @@ import {
   providerDisplayName,
   tonePillClass,
 } from "../format";
+
+export const StealthRefreshTarget = createContext<string | null | undefined>(null);
 
 export function formatRolloverQueuedHint(
   queuedUntil: number | undefined,
@@ -304,6 +308,8 @@ export function AccountRow({
   refreshing,
 }: AccountRowProps) {
   const key = accountKey(account);
+  const isStealthRefreshing = useContext(StealthRefreshTarget) === key;
+  const stealthRetryMs = (account.stealthRetryAt ?? 0) - now;
   const name = accountDisplayName(account);
   const safeId = key.replace(/[^a-zA-Z0-9_-]/g, "-");
   const detailsId = `details-${safeId}`;
@@ -319,7 +325,7 @@ export function AccountRow({
   const currentRemaining = getEffectiveRemaining(account);
   const hasHistoryOnly = Boolean(account.lastKnownQuota) && currentRemaining === null;
   const metricsUnavailable = expired || hasReadError || hasHistoryOnly;
-  const switchToRefresh = needsAntigravitySwitch(account);
+  const inactiveAntigravity = needsAntigravitySwitch(account);
 
   const effectiveRemaining = metricsUnavailable ? null : currentRemaining;
   const weeklyHistory = account.lastKnownQuota?.weekly;
@@ -338,6 +344,12 @@ export function AccountRow({
     now,
     !metricsUnavailable || Boolean(weeklyOpenAfterSessionReset),
   );
+  const switchToRefresh =
+    inactiveAntigravity &&
+    (metricsUnavailable ||
+      !isReadableQuota(account) ||
+      !account.weeklyReadAt ||
+      weeklyDisplay.kind !== "fresh");
   const statusBadge =
     expired || fiveDisplay.expired || weeklyDisplay.kind === "awaiting"
       ? { label: "Quota Expired", tone: "warn" as const }
@@ -384,7 +396,7 @@ export function AccountRow({
   const isSavingMeta = busyAction === metaId;
 
   const preferBoopPrimary =
-    !switchToRefresh &&
+    !inactiveAntigravity &&
     (account.status === "idle" ||
       account.status === "needs_check" ||
       (account.isActiveInOrca && needsForce));
@@ -528,6 +540,17 @@ export function AccountRow({
       </div>
 
       <div class="mt-2.5 space-y-2">
+        {isStealthRefreshing ? (
+          <p role="status" class="flex items-center gap-1.5 text-[12px] text-ink-muted">
+            <LoaderCircle size={13} class="shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+            Refreshing quota…
+          </p>
+        ) : inactiveAntigravity && stealthRetryMs > 0 ? (
+          <p class="flex items-center gap-1.5 text-[12px] text-ink-muted">
+            <Clock size={13} class="shrink-0" aria-hidden="true" />
+            Retry in about {Math.ceil(stealthRetryMs / 60_000)} min
+          </p>
+        ) : null}
         {(() => {
           if (switchToRefresh) {
             const five = formatQuotaEstimate(account.quotaEstimate?.fiveHour, now);

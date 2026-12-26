@@ -143,16 +143,18 @@ export function parseAgentListActive(raw: string, provider: string): boolean | n
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
+    if ("ok" in parsed && parsed.ok !== true) return null;
     const result = (parsed as { result?: unknown }).result;
     if (!result || typeof result !== "object") return null;
     const { agents, truncated } = result as { agents?: unknown; truncated?: unknown };
-    if (truncated === true || !Array.isArray(agents)) return null;
+    if ((truncated !== undefined && truncated !== false) || !Array.isArray(agents)) return null;
 
     let anyActive = false;
     for (const entry of agents) {
       if (!entry || typeof entry !== "object") return null;
       const { agent, state } = entry as { agent?: unknown; state?: unknown };
-      if (typeof agent !== "string" || typeof state !== "string") return null;
+      if (typeof agent !== "string" || !agent.trim() || typeof state !== "string" || !state.trim())
+        return null;
       if (agent === provider && state !== "done") {
         anyActive = true;
       }

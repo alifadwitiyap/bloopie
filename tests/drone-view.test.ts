@@ -73,6 +73,7 @@ const makeHero = (
 ): HeroEntry => ({
   provider,
   readyCount: 0,
+  readyToUseCount: 0,
   sleepyCount: 0,
   ...overrides,
 });
@@ -119,7 +120,7 @@ test("only providers with linked accounts get a card and tab", () => {
   assert.match(textOf(overview), /No active account/);
   assert.deepEqual(
     buttonsIn(tabs).map((node) => node.props["aria-label"] ?? textOf(node)),
-    ["All", "Google Antigravity", "Codex"],
+    ["All", "Google Antigravity: 0 ready to use", "Codex: 1 ready to use"],
   );
   assert.deepEqual(computeProviderHeroes([], defaults, now).heroes, []);
 });
@@ -261,6 +262,7 @@ test("DroneView renders fleet counts and refreshing state and routes native butt
   const heroes: HeroEntry[] = [
     makeHero("antigravity", {
       readyCount: 1,
+      readyToUseCount: 0,
       sleepyCount: 0,
       active: ranked({
         provider: "antigravity",
@@ -278,6 +280,7 @@ test("DroneView renders fleet counts and refreshing state and routes native butt
     }),
     makeHero("claude", {
       readyCount: 0,
+      readyToUseCount: 0,
       sleepyCount: 0,
       active: ranked({
         provider: "claude",
@@ -573,4 +576,45 @@ test("HeroCard shows quota rows for Next Dive #2, handles idle backup history, a
   );
   assert.equal((duplicateBackupText.match(/5h 70% left/g) ?? []).length, 1);
   assert.equal((duplicateBackupText.match(/Weekly 80% left/g) ?? []).length, 1);
+});
+test("provider tabs count accounts with both verified quota windows strictly above 20%", () => {
+  const { heroes } = computeProviderHeroes(
+    [
+      account({
+        provider: "codex",
+        accountId: "active",
+        isActiveInOrca: true,
+        fiveHourRemainingPercent: 20.1,
+      }),
+      account({
+        provider: "codex",
+        accountId: "idle",
+        fiveHourUsedPercent: 0,
+        fiveHourRemainingPercent: 100,
+        fiveHourResetsAt: null,
+      }),
+      account({ provider: "codex", accountId: "five-at-limit", fiveHourRemainingPercent: 20 }),
+      account({ provider: "codex", accountId: "weekly-at-limit", weeklyRemainingPercent: 20 }),
+      account({ provider: "codex", accountId: "unknown-weekly", weeklyRemainingPercent: null }),
+      account({ provider: "codex", accountId: "unknown-five", fiveHourRemainingPercent: null }),
+      account({ provider: "codex", accountId: "expired", fiveHourResetsAt: at(0) }),
+      account({ provider: "codex", accountId: "old-weekly", weeklyReadAt: at(-61) }),
+      account({ provider: "codex", accountId: "read-error", readError: "Unavailable" }),
+      account({ provider: "claude", accountId: "low", weeklyRemainingPercent: 19 }),
+    ],
+    { ...defaults, recommendationQuotaThresholdPercent: 90 },
+    now,
+  );
+
+  const tabs = ProviderTabs({
+    heroes,
+    providerFilter: "codex",
+    onProvider: () => {},
+    refreshing: false,
+  });
+  const [, claude, codex] = buttonsIn(tabs);
+  assert.equal(claude.props["aria-label"], "Claude Code: 0 ready to use");
+  assert.equal(codex.props["aria-label"], "Codex: 2 ready to use");
+  assert.equal(textOf(codex).trim(), "2");
+  assert.equal(textOf(claude).trim(), "0");
 });

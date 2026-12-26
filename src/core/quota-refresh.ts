@@ -26,7 +26,11 @@ export function newestQuotaReadingAt(account: QuotaRefreshReading): number {
   );
 }
 
-function crossedQuotaReset(account: QuotaRefreshReading, now: number): boolean {
+export function crossedQuotaReset(
+  account: QuotaRefreshReading,
+  now: number,
+  since = -Infinity,
+): boolean {
   const weeklyReadAt =
     parseMs(account.weeklyReadAt) ??
     parseMs(account.lastKnownQuota?.weekly?.updatedAt) ??
@@ -34,7 +38,7 @@ function crossedQuotaReset(account: QuotaRefreshReading, now: number): boolean {
   const fiveHourReadAt = parseMs(account.lastKnownQuota?.fiveHour?.updatedAt) ?? weeklyReadAt;
   const crossed = (value: string | null | undefined, readAt: number) => {
     const reset = parseMs(value);
-    return reset !== null && reset > readAt && reset <= now;
+    return reset !== null && reset > Math.max(readAt, since) && reset <= now;
   };
   return (
     crossed(account.weeklyResetsAt ?? account.lastKnownQuota?.weekly?.resetsAt, weeklyReadAt) ||

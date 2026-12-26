@@ -1,6 +1,9 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { h, render } from "preact";
+import { act } from "preact/test-utils";
 import {
+  App,
   computeProviderHeroes,
   countQueuedRolloverAccounts,
   findCrossedResets,
@@ -17,9 +20,251 @@ import {
   validateManualGapInput,
 } from "../src/panel/components/SettingsDrawer";
 import { isExpired } from "../src/panel/format";
-import { accountKey, defaultView, type ViewState } from "../src/shared/protocol";
+import {
+  type Action,
+  accountKey,
+  defaultView,
+  type PanelState,
+  type ViewState,
+} from "../src/shared/protocol";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
+
+// Only the DOM surface Preact needs to mount the panel and dispatch a click in Node.
+class PanelNode {
+  parentNode: PanelNode | null = null;
+  childNodes: PanelNode[] = [];
+  attributes = new Map<string, string>();
+  listeners = new Map<string, EventListener>();
+  style = {};
+  onclick = null;
+
+  constructor(
+    public localName: string,
+    public data = "",
+  ) {}
+
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+
+  get nextSibling() {
+    const siblings = this.parentNode?.childNodes ?? [];
+    return siblings[siblings.indexOf(this) + 1] ?? null;
+  }
+
+  get textContent(): string {
+    return this.data + this.childNodes.map((child) => child.textContent).join("");
+  }
+
+  get nodeType() {
+    return this.localName === "#text" ? 3 : 1;
+  }
+
+  insertBefore(child: PanelNode, before: PanelNode | null) {
+    child.remove();
+    const index = before ? this.childNodes.indexOf(before) : this.childNodes.length;
+    this.childNodes.splice(index, 0, child);
+    child.parentNode = this;
+  }
+
+  appendChild(child: PanelNode) {
+    this.insertBefore(child, null);
+  }
+
+  removeChild(child: PanelNode) {
+    this.childNodes.splice(this.childNodes.indexOf(child), 1);
+    child.parentNode = null;
+  }
+
+  remove() {
+    this.parentNode?.removeChild(this);
+  }
+
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, String(value));
+  }
+
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+  }
+
+  addEventListener(type: string, listener: EventListener) {
+    this.listeners.set(type, listener);
+  }
+
+  removeEventListener(type: string) {
+    this.listeners.delete(type);
+  }
+
+  showModal() {
+    this.setAttribute("open", "");
+  }
+  close() {
+    this.removeAttribute("open");
+  }
+
+  click() {
+    assert.equal(this.attributes.has("disabled"), false);
+    const click = this.listeners.get("click");
+    assert.ok(click);
+    click.call(this, new Event("click"));
+  }
+
+  elements(tag: string): PanelNode[] {
+    return [
+      ...(this.localName === tag ? [this] : []),
+      ...this.childNodes.flatMap((child) => child.elements(tag)),
+    ];
+  }
+}
+
+test("Antigravity sweep keeps Swimming Now on the origin and refreshes only the target row", async (t) => {
+  const readAt = Date.now();
+  const origin = account({
+    provider: "antigravity",
+    accountId: "origin",
+    label: "Origin account",
+    isActiveInOrca: true,
+    fiveHourResetsAt: new Date(readAt + 3_600_000).toISOString(),
+    weeklyResetsAt: new Date(readAt + 86_400_000).toISOString(),
+    weeklyReadAt: new Date(readAt).toISOString(),
+    fetchedAt: new Date(readAt).toISOString(),
+  });
+  const target = {
+    ...origin,
+    accountId: "target",
+    label: "Target account",
+    isActiveInOrca: false,
+    weeklyReadAt: undefined,
+  };
+  const backup = {
+    ...target,
+    accountId: "backup",
+    label: "Backup account",
+    stealthRetryAt: readAt + 30 * 60_000,
+  };
+  const snapshot: PanelState = {
+    accounts: [origin, target, backup],
+    activity: [],
+    models: {},
+    osScheduled: false,
+    settings: defaults,
+    stealthRefreshingAccountKey: accountKey(target),
+    uiViewState: { ...defaultView, providers: ["antigravity"] },
+  };
+  const refusal = "Refresh All can run after Antigravity has been idle for a minute.";
+  const actions: Action[] = [];
+  let publish: (state: PanelState) => void = () => assert.fail("Panel is not subscribed");
+  const root = new PanelNode("div");
+  const container = root as unknown as HTMLElement;
+  const noop = () => {};
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      visibilityState: "hidden",
+      addEventListener: noop,
+      removeEventListener: noop,
+      createElementNS: (_namespace: string, name: string) => new PanelNode(name),
+      createTextNode: (data: string) => new PanelNode("#text", data),
+    },
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      addEventListener: noop,
+      removeEventListener: noop,
+      localStorage: { getItem: () => null, setItem: noop },
+      orca: {
+        plugin: {
+          on: (_channel: string, listener: typeof publish) => {
+            publish = listener;
+            return { dispose: noop };
+          },
+          request: async (channel: string, action: Action) => {
+            assert.equal(channel, "boop.action");
+            actions.push(action);
+            return action.type === "refreshAllAntigravity"
+              ? { ...fresh, stealthRefreshStatus: refusal }
+              : snapshot;
+          },
+        },
+      },
+    },
+  });
+  t.after(() => {
+    render(null, container);
+    Reflect.deleteProperty(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "document");
+  });
+
+  const fresh = {
+    ...snapshot,
+    stealthRefreshingAccountKey: null,
+    accounts: [origin, { ...target, weeklyReadAt: origin.weeklyReadAt }, backup],
+  };
+  await act(() => render(h(App, {}), container));
+  await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
+
+  const row = (label: string) => {
+    const matched = root.elements("article").find((node) => node.textContent.includes(label));
+    assert.ok(matched, `Expected row for ${label}`);
+    return matched;
+  };
+  const refreshButton = () =>
+    root.elements("button").find((node) => node.textContent === "Refresh All");
+  const swimming = root
+    .elements("div")
+    .find((node) => node.childNodes.some((child) => child.data === "Swimming Now"))?.parentNode;
+  assert.ok(swimming, root.textContent);
+  assert.match(swimming.textContent, /Origin account/);
+  assert.doesNotMatch(swimming?.textContent ?? "", /Target account/);
+  assert.equal(
+    root.elements("p").filter((node) => node.textContent === "Refreshing quota…").length,
+    1,
+  );
+  assert.match(row("Target account").textContent, /Refreshing quota…/);
+  assert.match(row("Backup account").textContent, /Retry in about 30 min/);
+  const pendingSwitch = row("Target account")
+    .elements("button")
+    .find((node) => node.textContent === "Switch & Refresh");
+  assert.ok(pendingSwitch);
+  assert.equal(pendingSwitch.attributes.has("disabled"), false);
+  assert.equal(refreshButton()?.attributes.has("disabled"), true);
+
+  await act(() => publish(fresh));
+  assert.doesNotMatch(root.textContent, /Refreshing quota…/);
+  assert.match(row("Target account").textContent, /Switch 🐋/);
+  assert.doesNotMatch(row("Target account").textContent, /Switch & Refresh/);
+  const manualButton = refreshButton();
+  assert.ok(manualButton);
+  await act(async () => {
+    manualButton.click();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+  assert.deepEqual(actions, [{ type: "state" }, { type: "refreshAllAntigravity" }]);
+  assert.ok(
+    root
+      .elements("p")
+      .some((node) => node.attributes.get("role") === "status" && node.textContent === refusal),
+  );
+
+  await act(() => publish({ ...fresh, uiViewState: defaultView }));
+  assert.equal(refreshButton(), undefined);
+  const settingsButton = root
+    .elements("button")
+    .find((b) => b.attributes.get("aria-label") === "Open settings");
+  assert.ok(settingsButton);
+  await act(() => settingsButton.click());
+  const input = root
+    .elements("input")
+    .find((i) => i.attributes.get("id") === "set-stealth-interval");
+  assert.ok(input);
+  assert.equal(input.attributes.get("min"), "10");
+  assert.equal(input.attributes.get("max"), "120");
+  assert.equal(input.attributes.get("value"), "20");
+  assert.match(root.textContent, /reduce rate limits/);
+});
 
 test("sanitizeView keeps single provider, clears model, and sanitizes invalid fields", () => {
   const dirty = {

@@ -77,6 +77,7 @@ export interface ProviderAdapter {
       model?: string;
       extraArgs?: string[];
       timeoutMs: number;
+      signal?: AbortSignal;
     },
   ): Promise<BoopResult>;
 }

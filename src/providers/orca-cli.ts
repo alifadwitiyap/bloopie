@@ -36,6 +36,7 @@ export interface RunCliOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export function isVaultPath(targetPath: string): boolean {
@@ -440,6 +441,7 @@ export async function isCommandInstalled(command: string): Promise<boolean> {
 
 export async function runCli(command: string, args: string[], options: RunCliOptions = {}) {
   const invocation = await resolveCliInvocation(command);
+  if (options.signal?.aborted) return { ok: false, stdout: "", error: "Cancelled" };
   if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
   const { executable, prefix } = invocation;
   const childEnv =
@@ -705,6 +707,7 @@ export function createAdapter(
           cwd,
           env,
           timeoutMs: options.timeoutMs,
+          signal: options.signal,
         }),
       );
       if (id === "antigravity") invalidateAccountList();

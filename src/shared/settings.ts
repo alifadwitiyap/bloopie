@@ -6,6 +6,8 @@ export type ProviderStrategy = { mode: BloopStrategyMode; manualGapMinutes?: num
 export const defaults = {
   autoBoopEnabled: true,
   pollIntervalMinutes: 10,
+  antigravityStealthRefreshEnabled: true,
+  antigravityStealthRefreshIntervalMinutes: 20,
   postResetBufferMinutes: 2,
   cooldownMinutes: 15,
   activeHoursStart: "00:00",
@@ -36,7 +38,15 @@ export function parseSettings(input: Record<string, unknown>): Settings {
   for (const rule of settingsSchema) {
     const key = rule.key as keyof Settings;
     if (!Object.hasOwn(input, key)) continue;
-    const value = input[key];
+    let value = input[key];
+    if (
+      key === "antigravityStealthRefreshIntervalMinutes" &&
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= 1 &&
+      value < 10
+    )
+      value = 10;
     const invalid = new Error(`Invalid setting: ${key}`);
     if (key === "providerStrategies") {
       const map = typeof value === "string" ? JSON.parse(value) : value;

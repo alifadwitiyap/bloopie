@@ -34,16 +34,30 @@ import {
   saveDiskState,
   withDiskLock,
 } from "./core/state";
+import {
+  isSensitiveFailure,
+  STEALTH_IDLE_SAMPLE_INTERVAL_MS,
+  StealthRefreshCoordinator,
+  type StealthTiming,
+} from "./core/stealth-refresh";
 import { detectProviderActive, evaluateAutoSwitch, switchAccount } from "./core/switcher";
-import { antigravity, readAntigravityQuota } from "./providers/antigravity";
+import {
+  antigravity,
+  parseAntigravityPools,
+  parseAntigravityUsageJson,
+  readAntigravityQuota,
+  verifyActiveAntigravityIdentity,
+} from "./providers/antigravity";
 import { claude } from "./providers/claude";
 import { codex, readCodexQuota } from "./providers/codex";
-import { readUsageReadings, runCli, saveQuotaProbe } from "./providers/orca-accounts";
+import { readUsageReadings, runCli, saveQuotaProbe, withTempCwd } from "./providers/orca-accounts";
 import {
   DEFAULT_LIST_CACHE_TTL_MS,
   fetchOrcaAccountList,
   invalidateAccountList,
 } from "./providers/orca-cli";
+import { isSafeAccountId } from "./providers/quota-store";
+import { buildProviderSnapshots } from "./providers/snapshot-builder";
 import type { AccountQuotaSnapshot, ProviderAdapter } from "./providers/types";
 import { type PerfMetric, perfEnd, perfStart } from "./shared/perf";
 import {
@@ -150,6 +164,7 @@ export function formatStatusBar(
 export default async function activate(
   orca: OrcaWorkerApi,
   detectActive = detectProviderActive,
+  stealthTiming: StealthTiming = {},
 ): Promise<void> {
   const stateDir = getStateDir();
   const orcaDataPath = process.env.ORCA_USER_DATA_PATH;
@@ -193,6 +208,9 @@ export default async function activate(
   let mutationGeneration = 0;
   let mutating = false;
   let disposed = false;
+  let stealthEpoch = 0;
+  let stealthRequest: Promise<PanelState> | undefined;
+  let stealthTimer: ReturnType<typeof setInterval> | undefined;
   const quotaAttempts = new Map<string, QuotaAttempt>();
 
   try {
@@ -214,6 +232,9 @@ export default async function activate(
   } catch (err) {
     orca.log(`Failed to read storage state: ${String(err)}`);
   }
+  if (diskState.pendingStealthRestore)
+    persisted.pendingStealthRestore = diskState.pendingStealthRestore;
+  else delete persisted.pendingStealthRestore;
 
   async function readHostSettings(): Promise<Settings> {
     try {
@@ -221,7 +242,7 @@ export default async function activate(
       return parseSettings(raw);
     } catch (err) {
       orca.log(`Invalid plugin settings, automation paused: ${String(err)}`);
-      return { ...defaults, autoBoopEnabled: false };
+      return { ...defaults, autoBoopEnabled: false, antigravityStealthRefreshEnabled: false };
     }
   }
 
@@ -304,6 +325,7 @@ export default async function activate(
     const projected = rolloverQuotaAccounts(accounts, settings, now);
     const projectedByKey = new Map(projected.map((account) => [accountKey(account), account]));
     const liveKeys = new Set(accounts.map(accountKey));
+    const journal = stealth.active ?? persisted.pendingStealthRestore;
     const rollover = new Map(
       [...new Set(projected.map((account) => account.provider))].map((provider) => [
         provider,
@@ -323,8 +345,13 @@ export default async function activate(
           const record = persisted.ledger[key];
           const plan = rollover.get(a.provider);
           const entry = plan?.entries.get(key);
+          const retryAt = stealth.retryAt(key);
           return {
             ...a,
+            ...(journal && a.provider === "antigravity"
+              ? { isActiveInOrca: a.accountId === journal.originAccountId }
+              : {}),
+            stealthRetryAt: retryAt,
             availableModels: models[a.provider]?.length ? models[a.provider] : a.availableModels,
             ...(liveKeys.has(key) || a.readError
               ? { rolloverEligible: !!quota && quota.rolloverEligible !== false }
@@ -344,6 +371,10 @@ export default async function activate(
       ),
       accountLoadError,
       refreshError,
+      stealthRefreshingAccountKey: stealth.active
+        ? accountKey({ provider: "antigravity", accountId: stealth.active.targetAccountId })
+        : null,
+      stealthRefreshStatus: stealth.status,
       ...(quotaDeadline === undefined ? {} : { nextQuotaRefreshAt: quotaDeadline }),
       ...(quotaBatch || backgroundRefresh || queuedForce ? { quotaRefreshing: true } : {}),
       ...(pendingActions.size ? { pendingAction: pendingActions.values().next().value } : {}),
@@ -386,13 +417,19 @@ export default async function activate(
   let appliedRead: AccountRead | undefined;
   let readSequence = 0;
 
-  function getAccountRead(force = false): AccountRead {
-    if (accountRead?.generation === mutationGeneration && (!force || accountRead.force)) {
+  function getAccountRead(force = false, verifiedList?: Awaited<AccountRead["list"]>): AccountRead {
+    if (
+      !verifiedList &&
+      accountRead?.generation === mutationGeneration &&
+      (!force || accountRead.force)
+    ) {
       return accountRead;
     }
     const timing = perfStart();
     const startedAt = Date.now();
-    const list = fetchOrcaAccountList({ forceRefresh: force });
+    const list = verifiedList
+      ? Promise.resolve(verifiedList)
+      : fetchOrcaAccountList({ forceRefresh: force });
     const readings = readUsageReadings();
     const results = readAccounts(list, readings).finally(() => {
       perfEnd("worker.readAccounts", timing);
@@ -419,6 +456,7 @@ export default async function activate(
             accountList: list,
             readings,
             availableModels: liveModels.get(adapter.id)?.models ?? [],
+            persistQuota: adapter.id !== "antigravity" || !persisted.pendingStealthRestore,
           });
           return { id: adapter.id, snaps };
         } catch {
@@ -486,7 +524,7 @@ export default async function activate(
 
   async function updateAccounts(read: AccountRead, reconcile: boolean): Promise<void> {
     const [results, { data }] = await Promise.all([read.results, read.list]);
-    if (disposed) return;
+    if (disposed || mutating) return;
     if (read.generation !== mutationGeneration || read.id < (appliedRead?.id ?? 0)) {
       if (reconcile) await updateAccounts(getAccountRead(true), true);
       return;
@@ -600,7 +638,10 @@ export default async function activate(
         const probe =
           account.provider === "codex" && account.profileDir && account.email
             ? () => readCodexQuota({ ...account, requireWorkspaceMatch: codexEmailCount > 1 })
-            : account.provider === "antigravity" && account.isActiveInOrca && account.email
+            : account.provider === "antigravity" &&
+                !persisted.pendingStealthRestore &&
+                account.isActiveInOrca &&
+                account.email
               ? () => readAntigravityQuota(account)
               : null;
         if (!probe) return [];
@@ -663,7 +704,7 @@ export default async function activate(
   let queuedSwitchKey: string | undefined;
 
   function drainQuotaKeys() {
-    if (disposed || quotaBatch || backgroundRefresh) return;
+    if (disposed || mutating || stealthRequest || quotaBatch || backgroundRefresh) return;
     const pending = [...queuedQuotaKeys];
     const switched = queuedSwitchKey;
     queuedQuotaKeys.clear();
@@ -684,7 +725,7 @@ export default async function activate(
     switchedKey?: string,
     activeRead?: ActiveQuotaRead,
   ): Promise<void> {
-    if (disposed) return;
+    if (disposed || mutating) return;
     if (quotaBatch || (keys.length && backgroundRefresh)) {
       for (const key of keys) queuedQuotaKeys.add(key);
       if (switchedKey) queuedSwitchKey = switchedKey;
@@ -833,6 +874,9 @@ export default async function activate(
 
   function refreshFromPanel(mode: QuotaRefreshMode = "force"): Promise<PanelState> {
     if (disposed) return Promise.resolve(panelState());
+    if (stealthRequest) {
+      return mode === "force" ? stealthRequest.then(() => refreshFromPanel(mode)) : stealthRequest;
+    }
     if (mode === "keep-warm") {
       if (transactions || quotaBatch || panelRefresh || backgroundRefresh || queuedForce) {
         return Promise.resolve(panelState());
@@ -868,6 +912,7 @@ export default async function activate(
         const active =
           mode === "force" &&
           !transactions &&
+          !persisted.pendingStealthRestore &&
           trusted?.generation === mutationGeneration &&
           Date.now() - trusted.startedAt < DEFAULT_LIST_CACHE_TTL_MS
             ? accounts.find((a) => a.provider === "antigravity" && a.isActiveInOrca && a.email)
@@ -932,7 +977,8 @@ export default async function activate(
   }
 
   async function runAutoSwitchLocked(): Promise<void> {
-    if (!settings.autoSwitchEnabled) return;
+    if (disposed || !settings.autoSwitchEnabled || persisted.pendingStealthRestore) return;
+    const epoch = stealthEpoch;
     const now = Date.now();
     const providers = [...new Set(accounts.map((a) => a.provider))];
     for (const provider of providers) {
@@ -951,6 +997,7 @@ export default async function activate(
         { provider, accounts, settings, now, providerActive },
         selection,
       );
+      if (disposed || epoch !== stealthEpoch) return;
       if (!decision.shouldSwitch || !decision.to) continue;
       const { accountId } = decision.to;
       const res = await mutateProvider(() => switchAccount(adapter, accountId));
@@ -980,6 +1027,7 @@ export default async function activate(
     bypassRollover = false,
     onRolloverQueued?: () => void,
   ): Promise<"booped" | "skipped" | "failed"> {
+    if (target.provider === "antigravity" && persisted.pendingStealthRestore) return "skipped";
     const adapter = adapterMap.get(target.provider);
     if (!adapter || !(await adapter.isInstalled())) return "skipped";
     await refreshModels(adapter, true);
@@ -1026,12 +1074,255 @@ export default async function activate(
     });
   }
 
+  let selectionRead: Awaited<AccountRead["list"]> | undefined;
+  let selectionId: string | null = null;
+  function verifiedStealthIdentity(
+    account: Pick<Account, "accountId" | "email" | "isActiveInOrca">,
+  ) {
+    return (
+      !!selectionRead?.rawJson && verifyActiveAntigravityIdentity(selectionRead.rawJson, account)
+    );
+  }
+
+  const stealth = new StealthRefreshCoordinator({
+    ...stealthTiming,
+    now: () => Date.now(),
+    detectActive: () => detectActive("antigravity"),
+    async getActiveAccountId() {
+      selectionRead = await fetchOrcaAccountList({ independent: true });
+      const { data } = selectionRead;
+      const provider = data?.providers.antigravity;
+      const active = provider?.accounts.find(({ id }) => id === provider.activeAccountId);
+      if (
+        active &&
+        verifiedStealthIdentity({
+          accountId: active.id,
+          email: active.email,
+          isActiveInOrca: true,
+        })
+      ) {
+        selectionId = active.id;
+      } else {
+        // A signed-out target still needs restoring when Orca confirms it is selected.
+        const target = persisted.pendingStealthRestore?.targetAccountId;
+        selectionId =
+          target &&
+          provider &&
+          (provider.selectedAccountId ?? provider.activeAccountId) === target &&
+          (!provider.activeAccountId || provider.activeAccountId === target)
+            ? target
+            : null;
+      }
+      return selectionId;
+    },
+    async selectAccount(id) {
+      if (!isSafeAccountId(id)) return { ok: false };
+      const result = await runCli("orca", [
+        "account",
+        "select",
+        "--agent",
+        "antigravity",
+        "--account",
+        id,
+      ]);
+      invalidateAccountList();
+      return result;
+    },
+    getAccounts: () => accounts,
+    getSettings: () => settings,
+    getState: () => persisted,
+    persist,
+    async refreshQuota(account, stillCurrent, signal) {
+      const before = selectionRead;
+      const windows = await readAntigravityQuota(account, {
+        readUsage: () =>
+          withTempCwd(async (cwd) => {
+            const result = await runCli("agy", ["usage", "--json"], { cwd, signal });
+            if (
+              isSensitiveFailure(result.error ?? result.stdout) &&
+              (!result.ok || !parseAntigravityUsageJson(result.stdout))
+            )
+              throw new Error("Antigravity rate limit or authentication challenge");
+            return result;
+          }),
+        signal,
+        fetchAccountList: (options) =>
+          !options?.forceRefresh && before
+            ? Promise.resolve(before)
+            : fetchOrcaAccountList(options),
+      });
+      if (
+        !(await stillCurrent()) ||
+        !windows ||
+        signal.aborted ||
+        !verifiedStealthIdentity(account)
+      )
+        return null;
+      const data = selectionRead?.data;
+      if (!data) return null;
+      const reading = buildProviderSnapshots({
+        provider: "antigravity",
+        listResult: { providers: data.providers, rateLimits: {} },
+        readings: {
+          version: 1,
+          series: Object.fromEntries(
+            Object.entries(windows).map(([name, point]) => [
+              `local|antigravity|${account.accountId}|${name}`,
+              { points: [point] },
+            ]),
+          ),
+        },
+        availableModels: liveModels.get("antigravity")?.models ?? account.availableModels,
+        resolveProfileDir: () => undefined,
+        buildModelPools: ({ matchingRateLimit, lookupFallback, availableModels }) =>
+          parseAntigravityPools(matchingRateLimit, lookupFallback, availableModels),
+      }).find((snapshot) => snapshot.accountId === account.accountId);
+      if (!reading || reading.readError) return null;
+      await saveQuotaProbe(account, windows, stateDir);
+      const [fresh] = applyMetaAndLedger([reading], persisted, Date.now(), settings, false);
+      if (!fresh) return null;
+      const key = accountKey(fresh);
+      accounts = accounts.map((entry) =>
+        accountKey(entry) === key ? { ...fresh, isActiveInOrca: false } : entry,
+      );
+      replaceDisplayProvider(
+        "antigravity",
+        accounts.filter((entry) => entry.provider === "antigravity"),
+        false,
+      );
+      emit();
+      return fresh;
+    },
+    async sendBoop(account, options) {
+      if (verifiedStealthIdentity(account)) return antigravity.sendBoop(account, options);
+      return {
+        provider: account.provider,
+        accountId: account.accountId,
+        status: "skipped",
+        reason: "no_verified_profile",
+        executedAt: new Date().toISOString(),
+        durationMs: 0,
+      };
+    },
+    onChange: () => {
+      if (!disposed) emit();
+    },
+  });
+
+  let nextAutoSweepAt = stealth.nextAutoSweepAt();
+  function replaceSettings(next: Settings) {
+    const changed =
+      settings.antigravityStealthRefreshIntervalMinutes !==
+      next.antigravityStealthRefreshIntervalMinutes;
+    settings = next;
+    if (changed) nextAutoSweepAt = stealth.nextAutoSweepAt();
+  }
+
+  function cancelStealth(): void {
+    stealthEpoch++;
+    stealth.cancel();
+  }
+
+  function canSweepBackups(): boolean {
+    return accounts.filter((account) => account.provider === "antigravity").length > 1;
+  }
+
+  function runStealth(mode: "auto" | "manual"): Promise<PanelState> {
+    if (stealthRequest) return stealthRequest;
+    const epoch = stealthEpoch;
+    const request = Promise.resolve()
+      .then(async () => {
+        await Promise.allSettled([panelRefresh, quotaBatch, backgroundRefresh]);
+        if (disposed || epoch !== stealthEpoch) return panelState();
+        return transaction(async () => {
+          await quotaBatch;
+          if (epoch !== stealthEpoch) return panelState();
+          selectionRead = undefined;
+          selectionId = null;
+          const result = await mutateProvider(() => stealth.run(mode));
+          if (disposed) return panelState();
+          if (!persisted.pendingStealthRestore) {
+            const verifiedList = selectionId && selectionRead;
+            const unchangedList =
+              !selectionRead && appliedRead ? await appliedRead.list : undefined;
+            const list = verifiedList || unchangedList;
+            if (list) await updateAccounts(getAccountRead(true, list), false);
+          }
+          if (result.allowAutoSwitch && result.refreshed && epoch === stealthEpoch) {
+            await runAutoSwitchLocked();
+            await persist();
+          }
+          queueCacheWrite();
+          updateSchedule();
+          return emit();
+        });
+      })
+      .catch((error) => {
+        orca.log(`Could not complete Antigravity refresh: ${String(error)}`);
+        return panelState();
+      })
+      .finally(() => {
+        stealthRequest = undefined;
+        drainQuotaKeys();
+      });
+    stealthRequest = request;
+    return request;
+  }
+
+  async function observeStealthIdle(agentEvent = false): Promise<void> {
+    if (disposed) return;
+    const backups = canSweepBackups();
+    let idle = backups && (await stealth.sampleIdle());
+    // An event can arrive during a sample that began before the event.
+    if (backups && agentEvent && !disposed) idle = await stealth.sampleIdle();
+    // A slow usage or Boop command must also yield to an external account switch.
+    const target = stealth.probing;
+    if (idle && target && !disposed) {
+      const { rawJson } = await fetchOrcaAccountList({ independent: true });
+      if (
+        target === stealth.probing &&
+        (!rawJson || !verifyActiveAntigravityIdentity(rawJson, target))
+      )
+        cancelStealth();
+    }
+    if (disposed) return;
+    const now = Date.now();
+    if (
+      !stealthRequest &&
+      !transactions &&
+      !mutating &&
+      !quotaBatch &&
+      !backgroundRefresh &&
+      now >= nextAutoSweepAt &&
+      (persisted.pendingStealthRestore ||
+        (idle &&
+          settings.antigravityStealthRefreshEnabled &&
+          isWithinActiveHours(now, settings.activeHoursStart, settings.activeHoursEnd)))
+    ) {
+      nextAutoSweepAt = stealth.nextAutoSweepAt();
+      await runStealth("auto");
+    }
+  }
+
+  function refreshAllAntigravity(): Promise<PanelState> {
+    if (pendingActions.has("refreshAllAntigravity")) return Promise.resolve(panelState());
+    cancelStealth();
+    const epoch = stealthEpoch;
+    return panelOperation("refreshAllAntigravity", async () => {
+      await stealthRequest;
+      if (disposed || epoch !== stealthEpoch) return panelState();
+      return runStealth("manual");
+    });
+  }
+
   function refreshAll(
     automatic: boolean,
     inHours: boolean,
     manualBatch?: { bypassRollover: boolean; reportQueued?: (count: number) => void },
     initialRead?: AccountRead,
+    allowAutoSwitch = true,
   ): Promise<PanelState> {
+    const epoch = stealthEpoch;
     return transaction(async () => {
       await fetchAllLocked(initialRead);
       if (disposed) return panelState();
@@ -1067,7 +1358,7 @@ export default async function activate(
         }
         manualBatch?.reportQueued?.(queued);
       }
-      if (!manualBatch) await runAutoSwitchLocked();
+      if (!manualBatch && allowAutoSwitch && epoch === stealthEpoch) await runAutoSwitchLocked();
       await persist();
       return emit();
     });
@@ -1116,6 +1407,7 @@ export default async function activate(
         await notify("Bloopie", message, "error");
         throw new Error(message);
       }
+      if (target.provider === "antigravity") delete persisted.pendingStealthRestore;
       const msg = `Switched ${target.provider} to ${target.label}`;
       void refreshModels(adapter);
       startQuotaRefresh("force", [key], key);
@@ -1137,7 +1429,7 @@ export default async function activate(
           await orca.settings.set(key, toHostSettingValue(key, merged[key]));
         }
       }
-      settings = merged;
+      replaceSettings(merged);
       await saveDiskSettings(settings, stateDir);
       updateSchedule();
       return emit();
@@ -1232,16 +1524,45 @@ export default async function activate(
     });
   }
 
+  activeCleanup = async () => {
+    disposed = true;
+    cancelStealth();
+    scheduler.stop();
+    clearInterval(stealthTimer);
+    clearTimeout(quotaEmitTimer);
+    for (const d of disposables) d.dispose();
+    disposables.length = 0;
+    await stealthRequest;
+    await cacheWrite;
+  };
+
+  const startupJournal = persisted.pendingStealthRestore;
+  if (startupJournal) {
+    stealthRequest = transaction(async () => {
+      await mutateProvider(() => stealth.recover());
+      return panelState();
+    }).finally(() => {
+      stealthRequest = undefined;
+    });
+    await stealthRequest.catch((error) =>
+      orca.log(`Could not recover Antigravity selection: ${String(error)}`),
+    );
+  }
+  if (disposed) return;
+  const allowStartupAutoSwitch = !startupJournal || selectionId === startupJournal.originAccountId;
+
   disposables.push(
     orca.settings.onDidChange(() => {
+      cancelStealth();
       void serialize(async () => {
-        settings = await readHostSettings();
+        replaceSettings(await readHostSettings());
         await saveDiskSettings(settings, stateDir);
         updateSchedule();
         emit();
       }).catch((error) => orca.log(String(error)));
     }),
     orca.events.on("agent.status.changed", () => {
+      void observeStealthIdle(true).catch((error) => orca.log(String(error)));
       void scheduler.onWakeEvent();
     }),
     orca.events.on("workspace.changed", () => {
@@ -1252,28 +1573,35 @@ export default async function activate(
         case "state": {
           const timing = perfStart();
           const state =
-            accountLoadAttempted || displayAccounts.length
+            accountLoadAttempted || displayAccounts.length || stealthRequest
               ? panelState()
               : await (panelRefresh ?? refreshPanel());
           perfEnd("worker.state", timing);
           return state;
         }
         case "refresh":
+          if (action.force === true) cancelStealth();
           void refreshFromPanel(action.force === true ? "force" : "passive").catch(() => {
             orca.log("Could not refresh Bloopie quotas");
           });
           return panelState();
+        case "refreshAllAntigravity":
+          return refreshAllAntigravity();
         case "boopAll":
+          cancelStealth();
           return panelOperation("boopAll", () =>
             refreshAll(false, true, { bypassRollover: action.bypassRollover === true }),
           );
         case "boop":
+          cancelStealth();
           return panelOperation(`boop:${action.key}`, () =>
             boopOne(action.key, action.force === true),
           );
         case "switch":
+          cancelStealth();
           return panelOperation(`switch:${action.key}`, () => switchOne(action.key));
         case "meta": {
+          cancelStealth();
           return panelOperation(
             `meta:${action.key}`,
             () =>
@@ -1315,6 +1643,7 @@ export default async function activate(
           );
         }
         case "settings":
+          cancelStealth();
           return panelOperation("settings", () => applySettingsPatch(action.patch), false);
         case "view": {
           return panelOperation(
@@ -1336,6 +1665,7 @@ export default async function activate(
       }
     }),
     orca.commands.register("boop.boopAll", async () => {
+      cancelStealth();
       let queued = 0;
       await refreshAll(false, true, {
         bypassRollover: false,
@@ -1346,6 +1676,9 @@ export default async function activate(
       return `Bloopie: finished booping eligible idle accounts${queued ? `, ${queued} queued by Rollover` : ""}`;
     }),
     orca.commands.register("boop.switchRecommended", async () => {
+      cancelStealth();
+      await stealthRequest;
+      if (disposed) return "Bloopie: worker stopped";
       await refreshPanel(getAccountRead(true));
       const view = explore(accounts, persisted.uiViewState, settings, Date.now());
       if (!view.best) return "Bloopie: no eligible recommended account";
@@ -1353,11 +1686,13 @@ export default async function activate(
       return `Bloopie: switched to ${view.best.label}`;
     }),
     orca.commands.register("boop.refresh", async () => {
+      cancelStealth();
       await refreshFromPanel();
       if (accountLoadError) return accountLoadError;
       return `Bloopie: refreshed ${accounts.length} account(s)`;
     }),
     orca.commands.register("boop.toggleAuto", async () => {
+      cancelStealth();
       const next = !settings.autoBoopEnabled;
       await applySettingsPatch({ autoBoopEnabled: next });
       return `Bloopie: auto-boop ${next ? "enabled" : "disabled"}`;
@@ -1377,27 +1712,27 @@ export default async function activate(
     }),
   );
 
-  activeCleanup = async () => {
-    disposed = true;
-    scheduler.stop();
-    clearTimeout(quotaEmitTimer);
-    for (const d of disposables) d.dispose();
-    disposables.length = 0;
-    await cacheWrite;
-  };
-
   updateSchedule();
-  const initialRead = getAccountRead();
+  const initialRead = getAccountRead(
+    false,
+    selectionId && selectionRead ? selectionRead : undefined,
+  );
   void refreshPanel(initialRead)
     .then(() => {
       if (!disposed && !backgroundRefresh) loadModels();
+      return observeStealthIdle();
     })
     .catch((error) => orca.log(String(error)));
+  stealthTimer = setInterval(() => {
+    void observeStealthIdle().catch((error) => orca.log(String(error)));
+  }, STEALTH_IDLE_SAMPLE_INTERVAL_MS);
+  stealthTimer.unref?.();
   void refreshAll(
     true,
     isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd),
     undefined,
     initialRead,
+    allowStartupAutoSwitch,
   ).catch((error) => orca.log(String(error)));
 }
 

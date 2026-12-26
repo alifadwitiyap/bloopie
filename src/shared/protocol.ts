@@ -8,6 +8,7 @@ export type Account = AccountQuotaSnapshot &
   AccountMeta & {
     needsCheck?: boolean;
     cooldownUntil?: number;
+    stealthRetryAt?: number;
     rolloverEligible?: boolean;
     rolloverLastBoopAt?: number;
     rolloverCycleBlocked?: boolean;
@@ -59,6 +60,8 @@ export type PanelState = {
   quotaRefreshing?: boolean;
   refreshing?: boolean;
   refreshError?: string;
+  stealthRefreshingAccountKey?: string | null;
+  stealthRefreshStatus?: string;
   pendingAction?: string;
   settings: Settings;
   uiViewState: ViewState;
@@ -70,6 +73,7 @@ export type Action =
   | { type: "state" }
   | { type: "boopAll"; bypassRollover?: boolean }
   | { type: "refresh"; force?: boolean }
+  | { type: "refreshAllAntigravity" }
   | { type: "boop"; key: string; force?: boolean }
   | { type: "switch"; key: string }
   | { type: "meta"; key: string; patch: Partial<AccountMeta> }
@@ -196,6 +200,7 @@ const readAccount = fields<PanelSnapshot["accounts"][number]>({
   customNote: optional(text),
   needsCheck: optional(bool),
   cooldownUntil: optional(finite),
+  stealthRetryAt: optional(finite),
   rolloverEligible: optional(bool),
   rolloverLastBoopAt: optional(finite),
   rolloverCycleBlocked: optional(bool),
