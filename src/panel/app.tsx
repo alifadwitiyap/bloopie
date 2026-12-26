@@ -12,7 +12,7 @@ import { render } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { compareRecommendationPriority, explore } from "../core/explore";
 import { parseMs } from "../core/guard";
-import { hasRecommendationQuota, rankAccounts } from "../core/priority";
+import { hasRecommendationQuota, LOW_QUOTA_PERCENT, rankAccounts } from "../core/priority";
 import { computeRolloverPlan, resolveProviderStrategy } from "../core/rollover";
 import {
   type Account,
@@ -29,7 +29,7 @@ import {
 } from "../shared/protocol";
 import { defaults as defaultSettings, type Settings } from "../shared/settings";
 import { AccountGroup } from "./components/AccountGroup";
-import { AccountRow } from "./components/AccountRow";
+import { AccountRow, resolveWeeklyDisplay, StealthRefreshTarget } from "./components/AccountRow";
 import { ActivityLog } from "./components/ActivityLog";
 import { DroneView } from "./components/DroneView";
 import { ExploreToolbar } from "./components/ExploreToolbar";
@@ -122,8 +122,17 @@ export function computeProviderHeroes(
             )[0]
         : undefined;
     const readyCount = eligible.filter((account) => !account.isActiveInOrca).length;
+    let readyToUseCount = 0;
     let sleepyCount = 0;
     for (const account of ranked) {
+      if (
+        (account.status === "active" || account.status === "idle") &&
+        (account.fiveHourRemainingPercent ?? 0) > LOW_QUOTA_PERCENT
+      ) {
+        const weekly = resolveWeeklyDisplay(account, now, true);
+        if (weekly.kind === "fresh" && (weekly.remaining ?? 0) > LOW_QUOTA_PERCENT)
+          readyToUseCount++;
+      }
       if (account.status !== "idle") continue;
       totalIdleCount++;
       if (!account.isActiveInOrca) sleepyCount++;
@@ -134,6 +143,7 @@ export function computeProviderHeroes(
       king: eligible[0],
       next: eligible[1] ?? idleBackup,
       readyCount,
+      readyToUseCount,
       sleepyCount,
     });
   }
@@ -181,6 +191,9 @@ export function nextClockDelayMs(accounts: Account[], now: number): number {
       typeof account.rolloverQueuedUntil === "number" &&
       Number.isFinite(account.rolloverQueuedUntil)
         ? account.rolloverQueuedUntil
+        : null,
+      typeof account.stealthRetryAt === "number" && Number.isFinite(account.stealthRetryAt)
+        ? account.stealthRetryAt
         : null,
     ];
     for (const target of candidates) {
@@ -525,7 +538,12 @@ export function App() {
         );
         if (!mounted.current) return null;
         if (revision === stateRevisionRef.current) applyServerState(next);
-        if (actionId && !next.pendingAction && document.visibilityState !== "hidden")
+        if (
+          actionId &&
+          action.type !== "refreshAllAntigravity" &&
+          !next.pendingAction &&
+          document.visibilityState !== "hidden"
+        )
           flashDone(actionId);
         return next;
       } catch (err) {
@@ -1230,6 +1248,31 @@ export function App() {
               refreshing={isRefreshing}
             />
 
+            {effectiveProviderFilter === "antigravity" && (
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    busyAction === "refreshAllAntigravity" ||
+                    Boolean(panelState.stealthRefreshingAccountKey)
+                  }
+                  onClick={() =>
+                    void sendAction({ type: "refreshAllAntigravity" }, "refreshAllAntigravity")
+                  }
+                  class="boop-press inline-flex min-h-[34px] items-center gap-1.5 rounded-[10px] border border-line bg-surface-card px-2.5 text-[12px] font-semibold text-ink hover:border-brand/50 disabled:opacity-60"
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                  Refresh All
+                </button>
+                <p
+                  role="status"
+                  class="min-w-0 flex-1 text-[12px] text-ink-muted [overflow-wrap:anywhere]"
+                >
+                  {panelState.stealthRefreshStatus}
+                </p>
+              </div>
+            )}
+
             {exploration === null ? (
               <DroneView
                 heroes={heroes}
@@ -1259,34 +1302,52 @@ export function App() {
                 />
 
                 <section aria-label="Accounts" class="space-y-[10px]">
-                  {exploration.matched === 0 ? (
-                    <div class="rounded-[16px] border border-line bg-surface-card px-[14px] py-[20px] text-center">
-                      <p class="text-[13px] font-medium text-ink">
-                        {hasActiveFilters
-                          ? "No other accounts match your filters"
-                          : "No other accounts"}
-                      </p>
-                      {hasActiveFilters ? (
-                        <button
-                          type="button"
-                          onClick={resetFilters}
-                          class="boop-press mt-[12px] inline-flex min-h-[34px] items-center gap-[6px] rounded-[10px] border border-brand/40 bg-brand-soft px-[12px] py-[6px] text-[12px] font-semibold text-brand"
-                        >
-                          <RotateCcw size={13} aria-hidden="true" />
-                          <span>Reset Filters</span>
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : view.groupBy === "none" ? (
-                    <div class="space-y-[10px]">
-                      {exploration.groups
-                        .filter((group) => !group.defaultCollapsed)
-                        .flatMap((group) =>
-                          group.accounts.map((account) => (
-                            <AccountRow
-                              key={accountKey(account)}
-                              account={account}
-                              rank={ranks.get(accountKey(account))}
+                  <StealthRefreshTarget.Provider value={panelState.stealthRefreshingAccountKey}>
+                    {exploration.matched === 0 ? (
+                      <div class="rounded-[16px] border border-line bg-surface-card px-[14px] py-[20px] text-center">
+                        <p class="text-[13px] font-medium text-ink">
+                          {hasActiveFilters
+                            ? "No other accounts match your filters"
+                            : "No other accounts"}
+                        </p>
+                        {hasActiveFilters ? (
+                          <button
+                            type="button"
+                            onClick={resetFilters}
+                            class="boop-press mt-[12px] inline-flex min-h-[34px] items-center gap-[6px] rounded-[10px] border border-brand/40 bg-brand-soft px-[12px] py-[6px] text-[12px] font-semibold text-brand"
+                          >
+                            <RotateCcw size={13} aria-hidden="true" />
+                            <span>Reset Filters</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : view.groupBy === "none" ? (
+                      <div class="space-y-[10px]">
+                        {exploration.groups
+                          .filter((group) => !group.defaultCollapsed)
+                          .flatMap((group) =>
+                            group.accounts.map((account) => (
+                              <AccountRow
+                                key={accountKey(account)}
+                                account={account}
+                                rank={ranks.get(accountKey(account))}
+                                now={now}
+                                busyAction={busyAction}
+                                doneAction={doneAction}
+                                refreshing={isRefreshing}
+                                onBoop={handleBoop}
+                                onSwitch={handleSwitch}
+                                onUpdateMeta={handleUpdateMeta}
+                              />
+                            )),
+                          )}
+                        {exploration.groups
+                          .filter((group) => group.defaultCollapsed)
+                          .map((group) => (
+                            <AccountGroup
+                              key={group.label}
+                              group={group}
+                              ranks={ranks}
                               now={now}
                               busyAction={busyAction}
                               doneAction={doneAction}
@@ -1295,11 +1356,11 @@ export function App() {
                               onSwitch={handleSwitch}
                               onUpdateMeta={handleUpdateMeta}
                             />
-                          )),
-                        )}
-                      {exploration.groups
-                        .filter((group) => group.defaultCollapsed)
-                        .map((group) => (
+                          ))}
+                      </div>
+                    ) : (
+                      <div class="space-y-[12px]">
+                        {exploration.groups.map((group) => (
                           <AccountGroup
                             key={group.label}
                             group={group}
@@ -1313,25 +1374,9 @@ export function App() {
                             onUpdateMeta={handleUpdateMeta}
                           />
                         ))}
-                    </div>
-                  ) : (
-                    <div class="space-y-[12px]">
-                      {exploration.groups.map((group) => (
-                        <AccountGroup
-                          key={group.label}
-                          group={group}
-                          ranks={ranks}
-                          now={now}
-                          busyAction={busyAction}
-                          doneAction={doneAction}
-                          refreshing={isRefreshing}
-                          onBoop={handleBoop}
-                          onSwitch={handleSwitch}
-                          onUpdateMeta={handleUpdateMeta}
-                        />
-                      ))}
-                    </div>
-                  )}
+                      </div>
+                    )}
+                  </StealthRefreshTarget.Provider>
                 </section>
               </>
             )}

@@ -35,6 +35,13 @@ test("agent parsing fails closed", () => {
   );
   assert.equal(parseAgentListActive('{"result":{"agents":[],"truncated":true}}', "claude"), null);
   assert.equal(parseAgentListActive("bad", "claude"), null);
+  for (const response of [
+    { ok: false, result: { agents: [] } },
+    { result: { agents: [], truncated: "true" } },
+    { result: { agents: [{ agent: "", state: "working" }] } },
+  ]) {
+    assert.equal(parseAgentListActive(JSON.stringify(response), "antigravity"), null);
+  }
 });
 
 test("automatic switching uses a low-quota fallback when no healthier account exists", () => {

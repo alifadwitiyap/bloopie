@@ -103,6 +103,22 @@
         "maximum": 60
       },
       {
+        "key": "antigravityStealthRefreshEnabled",
+        "title": "Antigravity stealth auto-refresh",
+        "type": "boolean",
+        "default": true,
+        "description": "Refresh inactive Antigravity accounts while Orca is idle"
+      },
+      {
+        "key": "antigravityStealthRefreshIntervalMinutes",
+        "title": "Antigravity stealth refresh interval (minutes)",
+        "type": "integer",
+        "default": 20,
+        "description": "Average minutes between idle refreshes during active hours",
+        "minimum": 10,
+        "maximum": 120
+      },
+      {
         "key": "postResetBufferMinutes",
         "title": "Post reset buffer minutes",
         "type": "integer",

@@ -86,6 +86,11 @@ function shouldBoop(
 test("Orca scalar settings and provider maps round trip and reject malformed values", () => {
   const host = Object.fromEntries(settingsSchema.map((s) => [s.key, s.default]));
   assert.deepEqual(parseSettings(host), defaults);
+  assert.equal(
+    parseSettings({ ...host, antigravityStealthRefreshIntervalMinutes: 5 })
+      .antigravityStealthRefreshIntervalMinutes,
+    10,
+  );
   assert.equal(Object.keys(host).length, Object.keys(defaults).length);
   assert.deepEqual(parseSettings({ providerModels: '{"codex":"mini"}' }).providerModels, {
     codex: "mini",

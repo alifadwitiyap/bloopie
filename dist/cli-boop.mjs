@@ -110,6 +110,7 @@ var readAccount = fields({
   customNote: optional(text),
   needsCheck: optional(bool),
   cooldownUntil: optional(finite),
+  stealthRetryAt: optional(finite),
   rolloverEligible: optional(bool),
   rolloverLastBoopAt: optional(finite),
   rolloverCycleBlocked: optional(bool),
@@ -446,7 +447,7 @@ var orca_plugin_default = {
     alt: "Bloopie quota dashboard with swimming orca mascots"
   },
   engines: {
-    orca: ">=1.4.248"
+    orca: ">=1.4.274"
   },
   main: "dist/main.mjs",
   capabilities: [
@@ -480,7 +481,9 @@ var orca_plugin_default = {
         id: "boop",
         title: "Bloopie",
         entry: "dist/panel/index.html",
-        icon: "gauge"
+        icon: {
+          path: "M2 14 C2 9 5 7 9 7 C14 7 15 11 16 13 C17 14 19 13 19 11 C17 11 16 9 16 7 C18 7 19 8 20 9 C20 7 21 6 23 6 C23 9 22 10 21 11 C21 17 16 20 10 20 C5 20 2 18 2 14 Z M7 13 L7 13.5 M9 4 Q8 2 6 2 M11 4 Q12 2 14 2"
+        }
       }
     ],
     commands: [
@@ -533,6 +536,22 @@ var orca_plugin_default = {
         description: "Fallback polling interval (min 2, max 60)",
         minimum: 2,
         maximum: 60
+      },
+      {
+        key: "antigravityStealthRefreshEnabled",
+        title: "Antigravity stealth auto-refresh",
+        type: "boolean",
+        default: true,
+        description: "Refresh inactive Antigravity accounts while Orca is idle"
+      },
+      {
+        key: "antigravityStealthRefreshIntervalMinutes",
+        title: "Antigravity stealth refresh interval (minutes)",
+        type: "integer",
+        default: 20,
+        description: "Average minutes between idle refreshes during active hours",
+        minimum: 10,
+        maximum: 120
       },
       {
         key: "postResetBufferMinutes",
@@ -717,6 +736,8 @@ var orca_plugin_default = {
 var defaults = {
   autoBoopEnabled: true,
   pollIntervalMinutes: 10,
+  antigravityStealthRefreshEnabled: true,
+  antigravityStealthRefreshIntervalMinutes: 20,
   postResetBufferMinutes: 2,
   cooldownMinutes: 15,
   activeHoursStart: "00:00",
@@ -745,7 +766,9 @@ function parseSettings(input) {
   for (const rule of settingsSchema) {
     const key = rule.key;
     if (!Object.hasOwn(input, key)) continue;
-    const value = input[key];
+    let value = input[key];
+    if (key === "antigravityStealthRefreshIntervalMinutes" && typeof value === "number" && Number.isInteger(value) && value >= 1 && value < 10)
+      value = 10;
     const invalid = new Error(`Invalid setting: ${key}`);
     if (key === "providerStrategies") {
       const map = typeof value === "string" ? JSON.parse(value) : value;
@@ -880,8 +903,16 @@ function sanitizePersistedState(raw) {
     uiViewState: sanitizeViewState(obj.uiViewState),
     activity,
     osScheduled: Boolean(obj.osScheduled),
-    lastCheckAt: typeof obj.lastCheckAt === "number" && Number.isFinite(obj.lastCheckAt) ? obj.lastCheckAt : 0
+    lastCheckAt: typeof obj.lastCheckAt === "number" && Number.isFinite(obj.lastCheckAt) ? obj.lastCheckAt : 0,
+    ...sanitizeStealthRestore(obj.pendingStealthRestore)
   };
+}
+function sanitizeStealthRestore(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const { provider, originAccountId, targetAccountId, startedAt } = raw;
+  if (provider !== "antigravity" || typeof originAccountId !== "string" || !originAccountId.trim() || typeof targetAccountId !== "string" || !targetAccountId.trim() || originAccountId === targetAccountId || typeof startedAt !== "number" || !Number.isSafeInteger(startedAt) || startedAt < 0)
+    return {};
+  return { pendingStealthRestore: { provider, originAccountId, targetAccountId, startedAt } };
 }
 function appendActivity(list, message, level, at) {
   return [...list, { at, message, level }].slice(-MAX_ACTIVITY);
@@ -1829,6 +1860,7 @@ async function isCommandInstalled(command) {
 }
 async function runCli(command, args, options = {}) {
   const invocation = await resolveCliInvocation(command);
+  if (options.signal?.aborted) return { ok: false, stdout: "", error: "Cancelled" };
   if (!invocation) return { ok: false, stdout: "", error: `${command} CLI missing from PATH` };
   const { executable, prefix } = invocation;
   const childEnv = command === "orca" ? { ...process.env, ...options.env, ORCA_CLI_COMMAND: void 0, ORCA_CLI_HANDOFF: void 0 } : options.env;
@@ -2038,7 +2070,8 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
         (cwd) => runCli(command, args(options.prompt, model, sanitizeExtraArgs(options.extraArgs)), {
           cwd,
           env,
-          timeoutMs: options.timeoutMs
+          timeoutMs: options.timeoutMs,
+          signal: options.signal
         })
       );
       if (id === "antigravity") invalidateAccountList();
@@ -2063,15 +2096,17 @@ function parseAgentListActive(raw, provider) {
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
+    if ("ok" in parsed && parsed.ok !== true) return null;
     const result = parsed.result;
     if (!result || typeof result !== "object") return null;
     const { agents, truncated } = result;
-    if (truncated === true || !Array.isArray(agents)) return null;
+    if (truncated !== void 0 && truncated !== false || !Array.isArray(agents)) return null;
     let anyActive = false;
     for (const entry of agents) {
       if (!entry || typeof entry !== "object") return null;
       const { agent, state } = entry;
-      if (typeof agent !== "string" || typeof state !== "string") return null;
+      if (typeof agent !== "string" || !agent.trim() || typeof state !== "string" || !state.trim())
+        return null;
       if (agent === provider && state !== "done") {
         anyActive = true;
       }
