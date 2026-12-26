@@ -24,6 +24,102 @@ var defaultView = {
   groupBy: "none",
   sortBy: "priority"
 };
+var PANEL_SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1e3;
+function invalidSnapshot() {
+  throw new TypeError("Invalid panel snapshot");
+}
+function record(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalidSnapshot();
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return invalidSnapshot();
+  return value;
+}
+function fields(schema) {
+  return (value) => {
+    const input = record(value);
+    const output = {};
+    for (const key in schema) {
+      const field = schema[key](Object.hasOwn(input, key) ? input[key] : void 0);
+      if (field !== void 0) output[key] = field;
+    }
+    return output;
+  };
+}
+var text = (value) => typeof value === "string" ? value : invalidSnapshot();
+var bool = (value) => typeof value === "boolean" ? value : invalidSnapshot();
+var finite = (value) => typeof value === "number" && Number.isFinite(value) ? value : invalidSnapshot();
+var percent = (value) => {
+  const number = finite(value);
+  return number >= 0 && number <= 100 ? number : invalidSnapshot();
+};
+var isoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+var date = (value) => {
+  const timestamp = text(value);
+  return isoTimestamp.test(timestamp) && Number.isFinite(Date.parse(timestamp)) ? timestamp : invalidSnapshot();
+};
+var optional = (read) => (value) => value === void 0 ? void 0 : read(value);
+var nullable = (read) => (value) => value === null ? null : read(value);
+var array = (read) => (value) => Array.isArray(value) ? Array.from(value, read) : invalidSnapshot();
+var oneOf = (choices) => (value) => choices.find((choice) => choice === value) ?? invalidSnapshot();
+var nullablePercent = nullable(percent);
+var nullableDate = nullable(date);
+var strings = array(text);
+var quotaWindowFields = {
+  fiveHourRemainingPercent: nullablePercent,
+  fiveHourResetsAt: nullableDate,
+  weeklyRemainingPercent: nullablePercent,
+  weeklyResetsAt: nullableDate
+};
+var readModelPool = fields({
+  ...quotaWindowFields,
+  poolId: text,
+  label: text,
+  models: strings
+});
+var readHistoricalWindow = fields({
+  remainingPercent: percent,
+  updatedAt: date,
+  resetsAt: optional(date)
+});
+var historicalWindowFields = {
+  fiveHour: optional(readHistoricalWindow),
+  weekly: optional(readHistoricalWindow)
+};
+var readAccount = fields({
+  ...quotaWindowFields,
+  provider: text,
+  accountId: text,
+  label: text,
+  email: optional(text),
+  isActiveInOrca: bool,
+  fiveHourUsedPercent: nullablePercent,
+  weeklyUsedPercent: nullablePercent,
+  weeklyReadAt: optional(date),
+  weeklyLastResetAt: optional(date),
+  effectiveRemainingPercent: nullablePercent,
+  lastKnownQuota: optional(
+    fields({ ...historicalWindowFields, poolLabel: optional(text) })
+  ),
+  quotaEstimate: optional(fields(historicalWindowFields)),
+  modelPools: optional(array(readModelPool)),
+  availableModels: strings,
+  fetchedAt: date,
+  readError: optional(text),
+  isShared: bool,
+  excludedFromAutoBoop: bool,
+  customNote: optional(text),
+  needsCheck: optional(bool),
+  cooldownUntil: optional(finite)
+});
+var readView = fields({
+  providers: strings,
+  model: text,
+  statuses: array(oneOf(statuses)),
+  search: text,
+  groupBy: oneOf(groups),
+  sortBy: oneOf(sorts)
+});
+var readAccounts = array(readAccount);
 
 // src/core/guard.ts
 var IDLE_RESET_THRESHOLD_MS = 299 * 6e4;
@@ -79,7 +175,7 @@ function shouldBoop(account, settings, now, options = {}) {
     return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
   const idle = isUnstarted(account, now);
-  const record = options.record;
+  const record2 = options.record;
   const cooldownMs = settings.cooldownMinutes * 6e4;
   if (!idle) {
     return { eligible: false, reason: "not_idle", cycleKey };
@@ -87,7 +183,7 @@ function shouldBoop(account, settings, now, options = {}) {
   if (!isFreshWeeklyQuota(account, now)) {
     return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
-  if (account.needsCheck || record?.needsCheck) {
+  if (account.needsCheck || record2?.needsCheck) {
     return { eligible: false, reason: "needs_check", cycleKey };
   }
   if (account.weeklyRemainingPercent === null && (account.lastKnownQuota?.weekly || account.weeklyLastResetAt)) {
@@ -111,15 +207,15 @@ function shouldBoop(account, settings, now, options = {}) {
   if (typeof account.cooldownUntil === "number" && account.cooldownUntil > now) {
     return { eligible: false, reason: "cooldown", cycleKey };
   }
-  if (record) {
-    const elapsed = now - record.lastBoopAt;
+  if (record2) {
+    const elapsed = now - record2.lastBoopAt;
     if (elapsed < cooldownMs) {
       return { eligible: false, reason: "cooldown", cycleKey };
     }
-    if (record.recoveryAttemptedAt === record.lastBoopAt) {
+    if (record2.recoveryAttemptedAt === record2.lastBoopAt) {
       return { eligible: false, reason: "needs_check", cycleKey };
     }
-    if (record.lastCycleKey === cycleKey && !isRecoveryPending(record)) {
+    if (record2.lastCycleKey === cycleKey && !isRecoveryPending(record2)) {
       return {
         eligible: false,
         reason: cycleKey === "idle" ? "needs_check" : "already_booped_cycle",
@@ -129,28 +225,28 @@ function shouldBoop(account, settings, now, options = {}) {
   }
   return { eligible: true, reason: "ok", cycleKey };
 }
-function isRecoveryPending(record) {
-  return !!record && !record.needsCheck && record.recoveryAttemptedAt !== void 0 && record.recoveryAttemptedAt > record.lastBoopAt;
+function isRecoveryPending(record2) {
+  return !!record2 && !record2.needsCheck && record2.recoveryAttemptedAt !== void 0 && record2.recoveryAttemptedAt > record2.lastBoopAt;
 }
-function reconcileNeedsCheck(account, record, now, cooldownMinutes) {
-  if (!record) return void 0;
-  if (!isReadableQuota(account)) return record;
+function reconcileNeedsCheck(account, record2, now, cooldownMinutes) {
+  if (!record2) return void 0;
+  if (!isReadableQuota(account)) return record2;
   if (!isUnstarted(account, now)) {
     return {
-      lastBoopAt: record.lastBoopAt,
+      lastBoopAt: record2.lastBoopAt,
       lastCycleKey: parseMs(account.fiveHourResetsAt) === null ? "active" : deriveCycleKey(account, now),
       needsCheck: false
     };
   }
   const cooldownMs = cooldownMinutes * 6e4;
-  if (isRecoveryPending(record)) return record;
-  if (record.needsCheck && now - record.lastBoopAt >= 2 * cooldownMs && (record.recoveryAttemptedAt === void 0 || record.recoveryAttemptedAt < record.lastBoopAt)) {
-    return { ...record, needsCheck: false, recoveryAttemptedAt: now };
+  if (isRecoveryPending(record2)) return record2;
+  if (record2.needsCheck && now - record2.lastBoopAt >= 2 * cooldownMs && (record2.recoveryAttemptedAt === void 0 || record2.recoveryAttemptedAt < record2.lastBoopAt)) {
+    return { ...record2, needsCheck: false, recoveryAttemptedAt: now };
   }
-  if (!record.needsCheck && (record.recoveryAttemptedAt === record.lastBoopAt || record.lastCycleKey === "idle" || record.lastCycleKey === deriveCycleKey(account, now)) && now - record.lastBoopAt >= cooldownMs) {
-    return { ...record, needsCheck: true };
+  if (!record2.needsCheck && (record2.recoveryAttemptedAt === record2.lastBoopAt || record2.lastCycleKey === "idle" || record2.lastCycleKey === deriveCycleKey(account, now)) && now - record2.lastBoopAt >= cooldownMs) {
+    return { ...record2, needsCheck: true };
   }
-  return record;
+  return record2;
 }
 function recordBoopAttempt(cycleKey, now, previous) {
   const recovered = previous?.recoveryAttemptedAt !== void 0 && previous.recoveryAttemptedAt >= previous.lastBoopAt;
@@ -169,8 +265,8 @@ function parseClockMinutes(hhmm) {
 function isWithinActiveHours(now, start, end) {
   const startMin = parseClockMinutes(start);
   const endMin = parseClockMinutes(end);
-  const date = new Date(now);
-  const current = date.getHours() * 60 + date.getMinutes();
+  const date2 = new Date(now);
+  const current = date2.getHours() * 60 + date2.getMinutes();
   if (startMin <= endMin) {
     return current >= startMin && current <= endMin;
   }
@@ -232,10 +328,11 @@ function shouldStaggerBoop(account, accounts, ledger, now, staggeredBoopMinutes)
   return accounts.some((other) => {
     if (other.provider !== account.provider || other.isShared || other.accountId === account.accountId)
       return false;
-    const record = ledger[accountKey(other)];
-    return !!record && record.lastBoopAt > cutoff;
+    const record2 = ledger[accountKey(other)];
+    return !!record2 && record2.lastBoopAt > cutoff;
   });
 }
+var KEEP_WARM_INTERVAL_MS = 7.5 * 6e4;
 
 // src/core/state.ts
 import { randomUUID } from "node:crypto";
@@ -919,8 +1016,8 @@ function computePercentPair(usedPercent) {
 function epochToIso(value, unit) {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
   const ms = unit === "s" ? value * 1e3 : value;
-  const date = new Date(ms);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  const date2 = new Date(ms);
+  return Number.isNaN(date2.getTime()) ? null : date2.toISOString();
 }
 function parseUpdatedAtMs(value) {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -1295,7 +1392,7 @@ function buildProviderSnapshots(options) {
 
 // src/providers/orca-cli.ts
 var DEFAULT_CLI_TIMEOUT_MS = 2e4;
-var DEFAULT_LIST_CACHE_TTL_MS = 2e3;
+var DEFAULT_LIST_CACHE_TTL_MS = 5e3;
 var MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 function isVaultPath(targetPath) {
   const segments = path3.normalize(targetPath).split(/[\\/]+/);
@@ -1503,7 +1600,49 @@ function sanitizeExtraArgs(extraArgs) {
   if (!extraArgs || extraArgs.length === 0) return [];
   return extraArgs.filter((arg) => typeof arg === "string" && !arg.includes("\0"));
 }
+function newResolutionCache(key) {
+  return {
+    key,
+    revision: 0,
+    executables: /* @__PURE__ */ new Map(),
+    invocations: /* @__PURE__ */ new Map()
+  };
+}
+var resolutionCache = newResolutionCache("");
+function getResolutionCache() {
+  const key = JSON.stringify([
+    process.env.PATH,
+    process.env.ORCA_CLI_COMMAND,
+    process.cwd(),
+    ...process.platform === "linux" ? [os2.homedir(), getOrcaDataRoot()] : []
+  ]);
+  if (resolutionCache.key !== key) resolutionCache = newResolutionCache(key);
+  return resolutionCache;
+}
+function invalidateCliInvocation(command) {
+  const { executables, invocations } = getResolutionCache();
+  const executable = invocations.get(command)?.executable ?? executables.get(command);
+  resolutionCache.revision++;
+  executables.delete(command);
+  invocations.delete(command);
+  if (!executable) return;
+  for (const [alias, resolved] of executables) {
+    if (resolved === executable) executables.delete(alias);
+  }
+  for (const [alias, invocation] of invocations) {
+    if (invocation.executable === executable) invocations.delete(alias);
+  }
+}
 async function resolveExecutable(command) {
+  const cache = getResolutionCache();
+  const cached = cache.executables.get(command);
+  if (cached) return cached;
+  const revision = cache.revision;
+  const executable = await findExecutable(command);
+  if (executable && cache.revision === revision) cache.executables.set(command, executable);
+  return executable;
+}
+async function findExecutable(command) {
   if (command.includes(path3.sep) || command.includes("/")) {
     try {
       await access(command, constants.X_OK);
@@ -1550,6 +1689,20 @@ async function resolveOrcaExecutable() {
   return await resolveExecutable("orca-ide") ?? await resolveExecutable("orca");
 }
 async function resolveCliInvocation(command) {
+  const cache = getResolutionCache();
+  const cached = cache.invocations.get(command);
+  if (cached) return { executable: cached.executable, prefix: [...cached.prefix] };
+  const revision = cache.revision;
+  const invocation = await findCliInvocation(command);
+  if (invocation && cache.revision === revision) {
+    cache.invocations.set(command, {
+      executable: invocation.executable,
+      prefix: [...invocation.prefix]
+    });
+  }
+  return invocation;
+}
+async function findCliInvocation(command) {
   const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
   if (executable) return { executable, prefix: [] };
   if (process.platform !== "win32") return null;
@@ -1587,13 +1740,16 @@ async function runCli(command, args, options = {}) {
         maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf8"
       },
-      (error, stdout, stderr) => resolve(
-        error ? {
-          ok: false,
-          stdout: "",
-          error: error.killed ? `${command} timed out` : `${command} failed (${error.code ?? "unknown"})${stderr?.trim() ? `: ${stderr.trim().slice(0, 400)}` : ""}`
-        } : { ok: true, stdout }
-      )
+      (error, stdout, stderr) => {
+        if (error?.code === "ENOENT") invalidateCliInvocation(command);
+        resolve(
+          error ? {
+            ok: false,
+            stdout: "",
+            error: error.killed ? `${command} timed out` : `${command} failed (${error.code ?? "unknown"})${stderr?.trim() ? `: ${stderr.trim().slice(0, 400)}` : ""}`
+          } : { ok: true, stdout }
+        );
+      }
     );
     child.stdin?.on("error", () => void 0);
     child.stdin?.end();
@@ -1609,17 +1765,17 @@ async function withTempCwd(fn) {
 }
 var cachedList = null;
 var inFlightList = null;
-function invalidateAccountListCache() {
+function invalidateAccountList() {
   cachedList = null;
   inFlightList = null;
 }
 async function fetchOrcaAccountList(options) {
   const now = Date.now();
-  if (!options?.forceRefresh && cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) {
-    return cachedList.result;
-  }
-  if (!options?.forceRefresh && inFlightList) {
-    return inFlightList;
+  if (!options?.forceRefresh && !options?.independent) {
+    if (cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) return cachedList.result;
+    if (inFlightList && now - inFlightList.at < DEFAULT_LIST_CACHE_TTL_MS) {
+      return inFlightList.request;
+    }
   }
   const request = (async () => {
     const list = () => runCli("orca", ["account", "list", "--json"], {
@@ -1637,15 +1793,16 @@ async function fetchOrcaAccountList(options) {
     if (!parsed) {
       return { data: null, error: "Invalid JSON from orca account list --json" };
     }
-    return { data: parsed };
+    return { data: parsed, rawJson: res.stdout };
   })();
-  inFlightList = request;
+  const flight = { at: now, request };
+  inFlightList = flight;
   try {
     const result = await request;
-    if (result.data && inFlightList === request) cachedList = { at: Date.now(), result };
+    if (result.data && inFlightList === flight) cachedList = { at: now, result };
     return result;
   } finally {
-    if (inFlightList === request) {
+    if (inFlightList === flight) {
       inFlightList = null;
     }
   }
@@ -1674,7 +1831,7 @@ async function selectOrcaAccount(agentId, accountId, timeoutMs = DEFAULT_CLI_TIM
     ["account", "select", "--agent", agentId, "--account", accountId],
     { timeoutMs }
   );
-  invalidateAccountListCache();
+  invalidateAccountList();
   if (!res.ok) {
     return { ok: false, error: res.error || "Failed to switch account in Orca" };
   }
@@ -1705,9 +1862,9 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
     switchAccount: (accountId) => selectOrcaAccount(id, accountId),
     async fetchAccounts(options) {
       const [list, readings, availableModels] = await Promise.all([
-        fetchOrcaAccountList(),
+        options?.accountList ?? fetchOrcaAccountList(),
         options?.readings ?? readUsageReadings(),
-        listAvailableModels()
+        options?.availableModels ?? listAvailableModels()
       ]);
       const listResult = list.data;
       if (!listResult) throw new Error(list.error ?? "Unable to list Orca accounts");
@@ -1779,7 +1936,7 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
           timeoutMs: options.timeoutMs
         })
       );
-      if (id === "antigravity") invalidateAccountListCache();
+      if (id === "antigravity") invalidateAccountList();
       return {
         ...base,
         status: result.ok ? "booped" : "failed",
@@ -1835,8 +1992,8 @@ function applyMetaAndLedger(snapshots, state, now, settings, reconcile = true) {
     const key = accountKey(snap);
     const meta = state.meta[key] ?? { isShared: false, excludedFromAutoBoop: false };
     const temp = { ...snap, ...meta };
-    const record = state.ledger[key];
-    const reconciled = reconcileNeedsCheck(boopQuota(temp, settings), record, now, cooldownMinutes);
+    const record2 = state.ledger[key];
+    const reconciled = reconcileNeedsCheck(boopQuota(temp, settings), record2, now, cooldownMinutes);
     if (reconcile && reconciled) state.ledger[key] = reconciled;
     const cooldownUntil = reconciled && now - reconciled.lastBoopAt < cooldownMinutes * 6e4 ? reconciled.lastBoopAt + cooldownMinutes * 6e4 : void 0;
     return {

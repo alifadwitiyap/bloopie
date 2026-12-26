@@ -1,5 +1,6 @@
 import {
   createAdapter,
+  fetchOrcaAccountList,
   isSafeAccountId,
   type ParsedWindow,
   parseRateWindow,
@@ -195,34 +196,40 @@ export function parseAntigravityUsageJson(
 
 export async function readAntigravityQuota(
   account: Pick<AccountQuotaSnapshot, "accountId" | "email" | "isActiveInOrca">,
+  {
+    fetchAccountList = fetchOrcaAccountList,
+    readUsage = () => withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd })),
+  }: {
+    fetchAccountList?: typeof fetchOrcaAccountList;
+    readUsage?: () => ReturnType<typeof runCli>;
+  } = {},
 ): Promise<Record<string, UsageReadingTuple> | null> {
   if (!account.isActiveInOrca || !isSafeAccountId(account.accountId)) return null;
 
-  const beforeList = await runCli("orca", ["account", "list", "--json"]);
-  if (!beforeList.ok || !verifyActiveAntigravityIdentity(beforeList.stdout, account)) {
+  const beforeList = await fetchAccountList();
+  if (!beforeList.rawJson || !verifyActiveAntigravityIdentity(beforeList.rawJson, account)) {
     return null;
   }
 
-  // agy can briefly return only one quota group while its usage view settles.
-  // Keep both groups when that happens so a transient partial response cannot
-  // make the panel lose either the 5h or weekly reading.
   const parsed: Record<string, UsageReadingTuple> = {};
   for (let attempt = 0; attempt < 2; attempt++) {
-    const usageResult = await withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd }));
-    if (usageResult.ok) Object.assign(parsed, parseAntigravityUsageJson(usageResult.stdout) ?? {});
-    const hasFiveHour = Object.keys(parsed).some((key) => key.endsWith("-5h"));
-    const hasWeekly = Object.keys(parsed).some((key) => key.endsWith("-weekly"));
-    if ((hasFiveHour && hasWeekly) || attempt === 1) break;
+    const usageResult = await readUsage();
+    const reading = usageResult.ok ? parseAntigravityUsageJson(usageResult.stdout) : null;
+
+    // The identity check must spawn after this usage attempt, including on retry.
+    const afterList = await fetchAccountList({ forceRefresh: true, independent: true });
+    if (!afterList.rawJson || !verifyActiveAntigravityIdentity(afterList.rawJson, account)) {
+      return null;
+    }
+    if (!reading) break;
+    Object.assign(parsed, reading);
+    const keys = Object.keys(parsed);
+    const hasFiveHour = keys.some((key) => key.endsWith("-5h"));
+    const hasWeekly = keys.some((key) => key.endsWith("-weekly"));
+    if (attempt === 1 || (hasFiveHour && hasWeekly)) break;
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
-  if (Object.keys(parsed).length === 0) return null;
-
-  const afterList = await runCli("orca", ["account", "list", "--json"]);
-  if (!afterList.ok || !verifyActiveAntigravityIdentity(afterList.stdout, account)) {
-    return null;
-  }
-
-  return parsed;
+  return Object.keys(parsed).length > 0 ? parsed : null;
 }
 
 function isThirdPartyModel(modelId: string): boolean {

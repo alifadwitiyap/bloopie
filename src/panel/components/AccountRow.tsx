@@ -58,7 +58,7 @@ export type WeeklyDisplay =
       kind: "history";
       percent: string;
       remaining: number;
-      resetsAt: string;
+      resetsAt: string | null;
       countdown: string;
       localReset: string | null;
       updatedAt: string;
@@ -67,6 +67,8 @@ export type WeeklyDisplay =
   | {
       kind: "awaiting";
       pastResetAt: string;
+      lastPercent: string | null;
+      remaining: number | null;
       localReset: string | null;
       updatedAt: string | null;
       lastReadAge: string | null;
@@ -93,7 +95,7 @@ export function formatLocalReset(iso: string | null | undefined): string | null 
 export function formatLastReadAge(iso: string | null | undefined, now: number): string | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return null;
+  if (!Number.isFinite(ts) || ts === 0) return null;
   const hours = Math.floor(Math.max(0, now - ts) / 3_600_000);
   return hours > 0 ? `${hours}h` : "<1h";
 }
@@ -137,6 +139,7 @@ export function resolveWeeklyDisplay(
     | "weeklyLastResetAt"
     | "lastKnownQuota"
     | "weeklyReadAt"
+    | "readError"
   >,
   now: number,
   mayShowFresh: boolean,
@@ -160,34 +163,44 @@ export function resolveWeeklyDisplay(
   }
 
   const weeklyHistory = account.lastKnownQuota?.weekly;
-  if (weeklyHistory?.resetsAt) {
-    const historyResetTs = Date.parse(weeklyHistory.resetsAt);
-    const historyPercent = formatPercent(weeklyHistory.remainingPercent);
-    if (Number.isFinite(historyResetTs) && historyResetTs > now && historyPercent !== "--") {
-      return {
-        kind: "history",
-        percent: historyPercent,
-        remaining: weeklyHistory.remainingPercent,
-        resetsAt: weeklyHistory.resetsAt,
-        countdown: formatCountdown(weeklyHistory.resetsAt, now),
-        localReset: formatLocalReset(weeklyHistory.resetsAt),
-        updatedAt: weeklyHistory.updatedAt,
-        lastReadAge: formatLastReadAge(weeklyHistory.updatedAt, now),
-      };
-    }
-  }
-
+  const historyPercent = formatPercent(weeklyHistory?.remainingPercent);
+  const historyReset = weeklyHistory?.resetsAt ?? null;
+  const historyCountdown = formatCountdown(historyReset, now);
   const pastResetAt = findPastKnownReset(
-    [account.weeklyLastResetAt, account.weeklyResetsAt, weeklyHistory?.resetsAt],
+    [account.weeklyLastResetAt, account.weeklyResetsAt, historyReset],
     now,
   );
+  if (
+    weeklyHistory &&
+    historyPercent !== "--" &&
+    (historyCountdown !== "--" || (account.readError && !historyReset && !pastResetAt))
+  ) {
+    return {
+      kind: "history",
+      percent: historyPercent,
+      remaining: weeklyHistory.remainingPercent,
+      resetsAt: historyReset,
+      countdown: historyCountdown,
+      localReset: formatLocalReset(historyReset),
+      updatedAt: weeklyHistory.updatedAt,
+      lastReadAge: formatLastReadAge(weeklyHistory.updatedAt, now),
+    };
+  }
   if (pastResetAt) {
+    const remaining =
+      weeklyHistory?.remainingPercent ??
+      (!account.readError && resetExpired ? account.weeklyRemainingPercent : null);
+    const lastPercent = formatPercent(remaining);
+    const updatedAt =
+      weeklyHistory?.updatedAt ?? (remaining === null ? null : (account.weeklyReadAt ?? null));
     return {
       kind: "awaiting",
       pastResetAt,
+      lastPercent: lastPercent === "--" ? null : lastPercent,
+      remaining,
       localReset: formatLocalReset(pastResetAt),
-      updatedAt: weeklyHistory?.updatedAt ?? null,
-      lastReadAge: weeklyHistory ? formatLastReadAge(weeklyHistory.updatedAt, now) : null,
+      updatedAt,
+      lastReadAge: formatLastReadAge(updatedAt, now),
     };
   }
 
@@ -218,6 +231,26 @@ export function resolveFiveHourTimerLabel(
     return { kind: "idle", text: "Window idle" };
   }
   return null;
+}
+
+export function resolveFiveHourDisplay(account: Ranked, now: number) {
+  const mayShowCurrent = !account.readError && account.status !== "unreadable";
+  const history = mayShowCurrent ? undefined : account.lastKnownQuota?.fiveHour;
+  const resetsAt = history?.resetsAt ?? (mayShowCurrent ? account.fiveHourResetsAt : null);
+  const expired = Boolean(resetsAt && Date.parse(resetsAt) <= now);
+  const countdown = formatCountdown(resetsAt, now);
+  return {
+    remaining:
+      history?.remainingPercent ?? (mayShowCurrent ? account.fiveHourRemainingPercent : null),
+    expired,
+    historical: Boolean(history),
+    countdown,
+    timer: expired
+      ? "Reset passed"
+      : history && countdown !== "--"
+        ? `resets in ${countdown}`
+        : resolveFiveHourTimerLabel(account, now, mayShowCurrent)?.text,
+  };
 }
 
 export function needsAntigravitySwitch(account: Pick<Ranked, "provider" | "isActiveInOrca">) {
@@ -287,15 +320,22 @@ export function AccountRow({
     Date.parse(account.weeklyResetsAt) > now;
 
   const providerName = providerDisplayName(account.provider);
-  const statusBadge = refreshing
-    ? { label: "Refreshing… 🫧", tone: "muted" as const }
-    : switchToRefresh && metricsUnavailable
-      ? { label: "Standby", tone: "muted" as const }
-      : hasHistoryOnly
-        ? { label: "Unavailable", tone: "warn" as const }
-        : expired && !hasReadError
-          ? { label: "Quota Expired", tone: "warn" as const }
-          : describeAccountStatus(account, rank);
+  const fiveDisplay = resolveFiveHourDisplay(account, now);
+  const weeklyDisplay = resolveWeeklyDisplay(
+    account,
+    now,
+    !metricsUnavailable || Boolean(weeklyOpenAfterSessionReset),
+  );
+  const statusBadge =
+    expired || fiveDisplay.expired || weeklyDisplay.kind === "awaiting"
+      ? { label: "Quota Expired", tone: "warn" as const }
+      : switchToRefresh && metricsUnavailable
+        ? { label: "Standby", tone: "muted" as const }
+        : hasReadError && fiveDisplay.historical
+          ? { label: "Last reading", tone: "muted" as const }
+          : hasHistoryOnly
+            ? { label: "Unavailable", tone: "warn" as const }
+            : describeAccountStatus(account, rank);
 
   const isLow =
     !metricsUnavailable &&
@@ -402,9 +442,7 @@ export function AccountRow({
   ) : null;
 
   const unavailableMessage = hasReadError
-    ? account.readError === "No fresh quota reading available"
-      ? "Quota unavailable. Use this account in Orca, then refresh."
-      : (account.readError ?? "Quota unavailable.")
+    ? (account.readError ?? "Quota unavailable.")
     : hasHistoryOnly
       ? "Waiting for fresh quota."
       : "Quota reading expired. Refresh to check current usage.";
@@ -507,35 +545,27 @@ export function AccountRow({
             );
           }
 
-          const fiveMayShowFresh = !metricsUnavailable;
-          const fivePercent = formatPercent(
-            fiveMayShowFresh ? account.fiveHourRemainingPercent : null,
-          );
-          const fiveTimer = resolveFiveHourTimerLabel(account, now, fiveMayShowFresh);
+          const fivePercent = formatPercent(fiveDisplay.remaining);
           const showFive =
-            !metricsUnavailable || Boolean(lastReadWeekly) || Boolean(weeklyOpenAfterSessionReset);
-          const weeklyDisplay = resolveWeeklyDisplay(
-            account,
-            now,
-            !metricsUnavailable || Boolean(weeklyOpenAfterSessionReset),
-          );
-
+            fiveDisplay.remaining !== null ||
+            !metricsUnavailable ||
+            Boolean(lastReadWeekly) ||
+            Boolean(weeklyOpenAfterSessionReset);
           return (
             <>
               {showFive ? (
                 <div class="space-y-1">
                   <div class="flex flex-wrap items-baseline justify-between gap-x-2 text-[12px]">
                     <span class="tabular-nums font-semibold text-ink">
-                      5h · {fivePercent === "--" ? "Unavailable" : `${fivePercent} left`}
+                      5h ·{" "}
+                      {fivePercent === "--"
+                        ? "Unavailable"
+                        : fiveDisplay.expired || fiveDisplay.historical
+                          ? `${fivePercent} last read`
+                          : `${fivePercent} left`}
                     </span>
-                    {fiveTimer ? (
-                      <span
-                        class={`text-ink-muted ${
-                          fiveTimer.kind === "countdown" ? "tabular-nums" : ""
-                        }`}
-                      >
-                        {fiveTimer.text}
-                      </span>
+                    {fiveDisplay.timer ? (
+                      <span class="tabular-nums text-ink-muted">{fiveDisplay.timer}</span>
                     ) : null}
                   </div>
                   {fivePercent !== "--" ? (
@@ -544,7 +574,7 @@ export function AccountRow({
                       aria-hidden="true"
                     >
                       <div
-                        class={`h-full rounded-full ${barFillClass(account.fiveHourRemainingPercent)}`}
+                        class={`h-full rounded-full ${fiveDisplay.expired || fiveDisplay.historical ? "bg-ink-muted/60" : barFillClass(fiveDisplay.remaining)}`}
                         style={{ width: fivePercent }}
                       />
                     </div>
@@ -566,9 +596,11 @@ export function AccountRow({
                     {weeklyDisplay.kind === "fresh"
                       ? `${weeklyDisplay.percent} left`
                       : weeklyDisplay.kind === "history"
-                        ? weeklyDisplay.percent
+                        ? `${weeklyDisplay.percent} last read`
                         : weeklyDisplay.kind === "awaiting"
-                          ? "Awaiting weekly reading"
+                          ? weeklyDisplay.lastPercent
+                            ? `${weeklyDisplay.lastPercent} last read · Reset passed`
+                            : "Awaiting weekly reading"
                           : "Unavailable"}
                   </span>
                   {weeklyDisplay.kind !== "awaiting" &&
@@ -609,14 +641,19 @@ export function AccountRow({
                 ) : null}
 
                 <div class="h-1.5 overflow-hidden rounded-full bg-surface-muted" aria-hidden="true">
-                  {weeklyDisplay.kind === "fresh" || weeklyDisplay.kind === "history" ? (
+                  {weeklyDisplay.kind !== "unavailable" ? (
                     <div
                       class={`h-full rounded-full ${
-                        weeklyDisplay.kind === "history"
-                          ? "bg-ink-muted/60"
-                          : barFillClass(weeklyDisplay.remaining)
+                        weeklyDisplay.kind === "fresh"
+                          ? barFillClass(weeklyDisplay.remaining)
+                          : "bg-ink-muted/60"
                       }`}
-                      style={{ width: weeklyDisplay.percent }}
+                      style={{
+                        width:
+                          weeklyDisplay.kind === "awaiting"
+                            ? (weeklyDisplay.lastPercent ?? "0%")
+                            : weeklyDisplay.percent,
+                      }}
                     />
                   ) : null}
                 </div>
@@ -654,7 +691,7 @@ export function AccountRow({
             </div>
           ) : null}
 
-          {!refreshing && metricsUnavailable ? (
+          {metricsUnavailable ? (
             <div class="flex items-start gap-1.5 rounded-[10px] bg-danger-soft px-2.5 py-2 text-[12px] text-danger">
               <AlertTriangle size={13} class="mt-0.5 shrink-0" aria-hidden="true" />
               <span class="min-w-0 flex-1 break-words">{unavailableMessage}</span>

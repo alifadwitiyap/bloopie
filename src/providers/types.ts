@@ -1,3 +1,4 @@
+import type { fetchOrcaAccountList } from "./orca-cli";
 import type { UsageReadingsFile } from "./quota-store";
 
 export interface ModelQuotaPool {
@@ -63,6 +64,8 @@ export interface ProviderAdapter {
   listAvailableModels(): Promise<string[]>; // Reads Orca built-in model catalog / CLI models
   supportsIsolatedProfile(): boolean;
   fetchAccounts(options?: {
+    accountList?: ReturnType<typeof fetchOrcaAccountList>;
+    availableModels?: string[];
     persistQuota?: boolean;
     readings?: Promise<UsageReadingsFile | null>;
   }): Promise<AccountQuotaSnapshot[]>;

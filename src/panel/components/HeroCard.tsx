@@ -1,7 +1,7 @@
 import { Check } from "lucide-preact";
 import { accountKey, type Ranked } from "../../shared/protocol";
 import { accountDisplayName, providerDisplayName } from "../format";
-import { ProviderIcon, resolveFiveHourTimerLabel, resolveWeeklyDisplay } from "./AccountRow";
+import { ProviderIcon, resolveFiveHourDisplay, resolveWeeklyDisplay } from "./AccountRow";
 
 export interface HeroEntry {
   provider: string;
@@ -90,7 +90,7 @@ function tone(value: number | null | undefined) {
       : "bg-brand";
 }
 function Quota({ account, now }: { account: Ranked; now: number }) {
-  const fiveTimer = resolveFiveHourTimerLabel(account, now, !account.readError);
+  const five = resolveFiveHourDisplay(account, now);
   const weeklyDisplay = resolveWeeklyDisplay(account, now, !account.readError);
   const row = (label: string, value: number | null, timer?: string, history?: string) => (
     <div class="space-y-[3px] text-[11px] tabular-nums">
@@ -112,22 +112,32 @@ function Quota({ account, now }: { account: Ranked; now: number }) {
       )}
     </div>
   );
-  const weekly =
-    weeklyDisplay.kind === "fresh" || weeklyDisplay.kind === "history"
-      ? weeklyDisplay.remaining
-      : null;
+  const weekly = weeklyDisplay.kind === "unavailable" ? null : weeklyDisplay.remaining;
   const countdown =
     "countdown" in weeklyDisplay && weeklyDisplay.countdown !== "--"
       ? `resets in ${weeklyDisplay.countdown}`
       : undefined;
   return (
     <div class="mt-[7px] space-y-[5px]">
-      {row("5h", account.readError ? null : account.fiveHourRemainingPercent, fiveTimer?.text)}
       {row(
-        weekly === null ? "Weekly unverified" : "Weekly",
+        "5h",
+        five.remaining,
+        five.timer,
+        five.expired || five.historical ? "Last reading" : undefined,
+      )}
+      {row(
+        weeklyDisplay.kind === "awaiting"
+          ? "Weekly reset passed"
+          : weekly === null
+            ? "Weekly unverified"
+            : "Weekly",
         weekly,
         countdown,
-        weeklyDisplay.kind === "history" ? `Last read ${weeklyDisplay.lastReadAge} ago` : undefined,
+        weekly !== null && (weeklyDisplay.kind === "history" || weeklyDisplay.kind === "awaiting")
+          ? weeklyDisplay.lastReadAge
+            ? `Last read ${weeklyDisplay.lastReadAge} ago`
+            : "Last reading"
+          : undefined,
       )}
     </div>
   );
@@ -159,7 +169,7 @@ export function HeroCard({
     !refreshing &&
     current.readyCount === 0 &&
     Boolean(active || king) &&
-    [active, king].every((account) => !account || (account.fiveHourRemainingPercent ?? 0) <= 0);
+    [active, king].every((account) => !account || account.fiveHourRemainingPercent === 0);
   const noActive = !active && !!king;
   if (exhausted)
     return (
@@ -200,11 +210,7 @@ export function HeroCard({
         {active ? (
           <>
             <Email account={active} />
-            {refreshing ? (
-              <span class="text-[11px] text-ink-muted">Refreshing…</span>
-            ) : (
-              <Quota account={active} now={now} />
-            )}
+            <Quota account={active} now={now} />
           </>
         ) : (
           <span class="text-[12px] text-ink-muted">No active account detected</span>

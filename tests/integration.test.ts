@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import childProcess, { execFile, execFileSync } from "node:child_process";
 import fs, { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -18,6 +18,7 @@ import {
   syncOsSchedule,
   updateCrontab,
 } from "../src/core/os-scheduler";
+import { MODEL_CATALOG_TTL_MS, savePanelCache } from "../src/core/panel-cache";
 import { rankAccount } from "../src/core/priority";
 import { quotaAttemptAfter, quotaRefreshAt } from "../src/core/quota-refresh";
 import {
@@ -46,7 +47,12 @@ import {
   runCli,
   saveQuotaProbe,
 } from "../src/providers/orca-accounts";
-import { type Action, defaultView, type PanelState } from "../src/shared/protocol";
+import {
+  type Action,
+  createPanelSnapshot,
+  defaultView,
+  type PanelState,
+} from "../src/shared/protocol";
 import { defaults, parseSettings, settingsSchema } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
@@ -394,20 +400,22 @@ test("Claude account refresh preserves the source timestamp and honors the weekl
   assert.equal(personal.lastKnownQuota, undefined);
 });
 
-test("quota probes persist only newer readings for the same provider and account", async (t) => {
+test("concurrent quota saves retain each account and only accept newer readings", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "orca-boop-quota-test-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const target = { provider: "codex", accountId: "team" };
   const observed = now / 1000;
-  await saveQuotaProbe(target, { weekly: [observed, 40, observed + 3600] }, dir);
-  await saveQuotaProbe(target, { weekly: [observed - 1, 80, observed + 3600] }, dir);
-  await saveQuotaProbe(
-    { ...target, accountId: "personal" },
-    { session: [observed, 20, null] },
-    dir,
-  );
+  await Promise.all([
+    saveQuotaProbe(target, { weekly: [observed, 40, observed + 3600] }, dir),
+    saveQuotaProbe(target, { weekly: [observed - 1, 80, observed + 3600] }, dir),
+    saveQuotaProbe({ ...target, accountId: "personal" }, { session: [observed, 20, null] }, dir),
+  ]);
   const history = parseUsageReadingsJson(await readFile(join(dir, "quota", "codex.json"), "utf8"));
   assert.equal(lookupFallbackWindow(history, "codex", "team", "weekly", now)?.remainingPercent, 60);
+  assert.equal(
+    lookupFallbackWindow(history, "codex", "personal", "session", now)?.remainingPercent,
+    80,
+  );
   assert.equal(lookupFallbackWindow(history, "codex", "personal", "weekly", now), null);
   assert.equal(lookupFallbackWindow(history, "claude", "team", "weekly", now), null);
 });
@@ -855,6 +863,280 @@ test("Windows runner creates and removes a native Task Scheduler job", {
   assert.equal(await isOsScheduleEnabled(), false);
 });
 
+test("worker serves cached quota before the live list and never switches from cache alone", {
+  timeout: 8000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-cache-runtime-"));
+  setFixtureEnv(t, {
+    BLOOPIE_STATE_DIR: dir,
+    ORCA_USER_DATA_PATH: dir,
+    PATH: dir,
+    ORCA_CLI_COMMAND: process.execPath,
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let signedOut = false;
+  const realExec = execFile;
+  const mockExec = t.mock.method(
+    childProcess,
+    "execFile",
+    (
+      command: string,
+      args: string[],
+      options: object,
+      callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      if (command === process.execPath && args[0] === "account") {
+        callback(
+          null,
+          signedOut
+            ? JSON.stringify({
+                ok: true,
+                result: { claude: { accounts: [], activeAccountId: null } },
+              })
+            : "unavailable",
+          "",
+        );
+        return {};
+      }
+      return Reflect.apply(realExec, childProcess, [command, args, options, callback]);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(async () => {
+    release();
+    await deactivate();
+    mockExec.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const cached = account({
+    accountId: "cache-only",
+    profileDir: "private",
+    fiveHourRemainingPercent: 88,
+  });
+  await savePanelCache(
+    dir,
+    createPanelSnapshot({
+      accounts: [cached],
+      models: { claude: ["cached-model"] },
+      settings: defaults,
+      activity: [],
+      osScheduled: false,
+      uiViewState: defaultView,
+    }),
+  );
+  for (const provider of [antigravity, claude, codex]) {
+    t.mock.method(provider, "fetchAccounts", async () => {
+      await gate;
+      return [];
+    });
+    t.mock.method(provider, "listAvailableModels", async () => []);
+  }
+  const switchAccount = t.mock.method(claude, "switchAccount", async () => ({ ok: true }));
+  let request!: (action: Action) => Promise<PanelState>;
+  const noop = () => ({ dispose() {} });
+  await activate(
+    {
+      host: { call: async () => ({}) },
+      events: { on: noop },
+      commands: { register: noop },
+      storage: { get: async () => undefined, set: async () => {} },
+      settings: { get: async () => ({ autoBoopEnabled: false }), onDidChange: noop },
+      panels: {
+        handle(_: string, fn: typeof request) {
+          request = fn;
+          return noop();
+        },
+        post: noop,
+      },
+      log: noop,
+    } as unknown as OrcaWorkerApi,
+    async () => false,
+  );
+  try {
+    const state = await Promise.race([
+      request({ type: "state" }),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error("State waited for live account listing")), 400).unref();
+      }),
+    ]);
+    assert.equal(state.accounts[0]?.fiveHourRemainingPercent, 88);
+    assert.equal(state.accounts[0]?.profileDir, undefined);
+  } finally {
+    release();
+  }
+  await assert.rejects(request({ type: "switch", key: "claude:cache-only" }), /Account not found/);
+  assert.equal(switchAccount.mock.calls.length, 0);
+  assert.equal((await request({ type: "state" })).accounts[0]?.fiveHourRemainingPercent, 88);
+  signedOut = true;
+  let state = await request({ type: "refresh", force: true });
+  const deadline = performance.now() + 2000;
+  while (state.quotaRefreshing) {
+    assert.ok(performance.now() < deadline);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    state = await request({ type: "state" });
+  }
+  assert.deepEqual(state.accounts, []);
+  await deactivate();
+  assert.deepEqual(JSON.parse(await readFile(join(dir, "panel-cache.json"), "utf8")).accounts, []);
+});
+
+test("worker reuses fresh catalogs and keeps model requests out of keep-warm and quota refresh", {
+  timeout: 8000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-warm-runtime-"));
+  setFixtureEnv(t, {
+    BLOOPIE_STATE_DIR: dir,
+    ORCA_USER_DATA_PATH: dir,
+    PATH: dir,
+    ORCA_CLI_COMMAND: "",
+  });
+  let currentTime = Date.now();
+  t.mock.method(Date, "now", () => currentTime);
+  let warm!: () => void;
+  const realInterval = globalThis.setInterval;
+  t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+    if (delay === 450_000) warm = callback;
+    return realInterval(callback, delay);
+  });
+  let releaseModels!: () => void;
+  const modelGate = new Promise<void>((resolve) => {
+    releaseModels = resolve;
+  });
+  t.after(async () => {
+    releaseModels();
+    await deactivate();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const providers = [antigravity, claude, codex];
+  const fresh = account({
+    weeklyReadAt: new Date(currentTime).toISOString(),
+    fetchedAt: new Date(currentTime).toISOString(),
+    weeklyResetsAt: new Date(currentTime + 24 * 60 * 60_000).toISOString(),
+    fiveHourResetsAt: new Date(currentTime + 24 * 60 * 60_000).toISOString(),
+  });
+  const models = Object.fromEntries(providers.map(({ id }) => [id, ["fixture-model"]]));
+  await savePanelCache(
+    dir,
+    createPanelSnapshot({
+      accounts: [fresh],
+      models,
+      settings: defaults,
+      activity: [],
+      osScheduled: false,
+      uiViewState: defaultView,
+    }),
+    Object.fromEntries(
+      providers.map(({ id }) => [id, currentTime - MODEL_CATALOG_TTL_MS + 60_000]),
+    ),
+  );
+  const fetches = providers.map((provider) =>
+    t.mock.method(provider, "fetchAccounts", async () => (provider === claude ? [fresh] : [])),
+  );
+  const catalogs = providers.map((provider) =>
+    t.mock.method(provider, "listAvailableModels", async () => {
+      await modelGate;
+      return ["new-model"];
+    }),
+  );
+  let request!: (action: Action) => Promise<PanelState>;
+  let startupDone = false;
+  const noop = () => ({ dispose() {} });
+  await activate(
+    {
+      host: { call: async () => ({}) },
+      events: { on: noop },
+      commands: { register: noop },
+      storage: {
+        get: async () => undefined,
+        set: async () => {
+          startupDone = true;
+        },
+      },
+      settings: {
+        get: async () => ({ autoBoopEnabled: false, pollIntervalMinutes: 60 }),
+        onDidChange: noop,
+      },
+      panels: {
+        handle(_: string, fn: typeof request) {
+          request = fn;
+          return noop();
+        },
+        post: noop,
+      },
+      log: noop,
+    } as unknown as OrcaWorkerApi,
+    async () => false,
+  );
+  async function waitFor(ready: () => boolean | Promise<boolean>) {
+    const deadline = performance.now() + 2000;
+    while (!(await ready())) {
+      assert.ok(performance.now() < deadline, "Worker did not reach the expected stage");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+  await waitFor(() => startupDone);
+  await withDiskLock(dir, async () => {});
+  assert.deepEqual(
+    fetches.map((fetch) => fetch.mock.calls.length),
+    [1, 1, 1],
+  );
+  assert.deepEqual(
+    catalogs.map((catalog) => catalog.mock.calls.length),
+    [0, 0, 0],
+  );
+
+  const passive = await request({ type: "refresh" });
+  assert.equal(passive.quotaRefreshing, undefined);
+  assert.deepEqual(
+    fetches.map((fetch) => fetch.mock.calls.length),
+    [1, 1, 1],
+  );
+  currentTime += 450_000;
+  const warmStarted = performance.now();
+  warm();
+  warm();
+  await waitFor(
+    async () =>
+      fetches[0].mock.calls.length === 2 && !(await request({ type: "state" })).quotaRefreshing,
+  );
+  if (process.env.BLOOPIE_PERF_LOG === "1") {
+    console.log(
+      "Fixture keep-warm completion ms",
+      Math.round((performance.now() - warmStarted) * 100) / 100,
+    );
+  }
+  assert.deepEqual(
+    fetches.map((fetch) => fetch.mock.calls.length),
+    [2, 2, 2],
+  );
+  assert.deepEqual(
+    catalogs.map((catalog) => catalog.mock.calls.length),
+    [0, 0, 0],
+  );
+
+  const force = await Promise.all([
+    request({ type: "refresh", force: true }),
+    request({ type: "refresh", force: true }),
+  ]);
+  assert.ok(force.every((state) => state.quotaRefreshing));
+  await waitFor(async () => !(await request({ type: "state" })).quotaRefreshing);
+  assert.deepEqual(
+    fetches.map((fetch) => fetch.mock.calls.length),
+    [3, 3, 3],
+  );
+  assert.deepEqual(
+    catalogs.map((catalog) => catalog.mock.calls.length),
+    [1, 1, 1],
+  );
+  assert.deepEqual((await request({ type: "state" })).models.claude, ["fixture-model"]);
+  releaseModels();
+  await waitFor(async () => (await request({ type: "state" })).models.claude[0] === "new-model");
+});
+
 test("worker RPC persists view and metadata, blocks duplicate boops, and refreshes after switch", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "orca-boop-test-"));
   setFixtureEnv(t, { PATH: dir });
@@ -875,6 +1157,19 @@ test("worker RPC persists view and metadata, blocks duplicate boops, and refresh
   }
   let switched = false;
   let failFetch = false;
+  let includeUnverifiedProbe = false;
+  t.mock.method(antigravity, "fetchAccounts", async () =>
+    includeUnverifiedProbe
+      ? [
+          account({
+            provider: "antigravity",
+            accountId: "unverified-probe",
+            email: "fixture@example.invalid",
+            isActiveInOrca: true,
+          }),
+        ]
+      : [],
+  );
   const send = t.mock.method(
     claude,
     "sendBoop",
@@ -929,14 +1224,24 @@ test("worker RPC persists view and metadata, blocks duplicate boops, and refresh
     );
     assert.equal((await request({ type: "state" })).accounts.length, 1);
     failFetch = true;
-    const degraded = await request({ type: "refresh" });
+    const degraded = await refresh();
     assert.equal(degraded.accounts.length, 1);
     assert.ok(degraded.accounts[0].readError && degraded.accountLoadError);
     failFetch = false;
-    assert.equal((await request({ type: "refresh" })).accountLoadError, undefined);
+    assert.equal((await refresh()).accountLoadError, undefined);
   });
+  async function refresh() {
+    let state = await request({ type: "refresh", force: true });
+    const deadline = Date.now() + 3000;
+    while (state.quotaRefreshing && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      state = await request({ type: "state" });
+    }
+    assert.equal(state.quotaRefreshing, undefined);
+    return state;
+  }
   const key = "claude:a";
-  const state = await request({ type: "refresh" });
+  const state = await refresh();
   assert.deepEqual(state, JSON.parse(JSON.stringify(state)));
   assert.equal(state.accounts[0].workspaceAccountId, undefined);
   assert.equal(state.accounts[0].profileDir, undefined);
@@ -973,6 +1278,13 @@ test("worker RPC persists view and metadata, blocks duplicate boops, and refresh
   assert.equal(
     JSON.parse(await readFile(join(dir, "state.json"), "utf8")).uiViewState.search,
     "alpha",
+  );
+  includeUnverifiedProbe = true;
+  const failedProbe = await refresh();
+  assert.ok(failedProbe.refreshError);
+  assert.equal(
+    failedProbe.accounts.find(({ provider }) => provider === "antigravity")?.weeklyRemainingPercent,
+    80,
   );
 });
 test("disk lock recovers immediately after its owner exits and respects a live owner", async (t) => {

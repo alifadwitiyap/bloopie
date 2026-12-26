@@ -18,8 +18,10 @@ import {
   type AccountMeta,
   type Action,
   accountKey,
+  createPanelSnapshot,
   defaultView,
   type PanelState,
+  parsePanelSnapshot,
   sorts,
   statuses,
   type ViewState,
@@ -38,6 +40,9 @@ export const STALE_FETCH_MS = 2 * 60_000;
 const PASSIVE_QUOTA_POLL_MS = 10 * 60_000;
 const MAX_CLOCK_TIMEOUT_MS = 60_000;
 const REFRESH_BURST_DEBOUNCE_MS = 2_000;
+const PANEL_SNAPSHOT_KEY = "boop.panel.snapshot";
+// Legacy readings can have a quota value without a recorded source time.
+const UNKNOWN_READING_AT = "1970-01-01T00:00:00.000Z";
 
 const INITIAL_STATE: PanelState = {
   accounts: [],
@@ -141,6 +146,8 @@ export function nextClockDelayMs(accounts: Account[], now: number): number {
     const candidates = [
       parseMs(account.fiveHourResetsAt),
       parseMs(account.weeklyResetsAt),
+      parseMs(account.lastKnownQuota?.fiveHour?.resetsAt),
+      parseMs(account.lastKnownQuota?.weekly?.resetsAt),
       parseMs(account.quotaEstimate?.fiveHour?.resetsAt),
       parseMs(account.quotaEstimate?.weekly?.resetsAt),
       typeof account.cooldownUntil === "number" && Number.isFinite(account.cooldownUntil)
@@ -181,13 +188,127 @@ export function scheduleAdaptiveClock(
   };
 }
 
-export function displayAccount(account: Account, freshSince: number, now: number): Account {
-  if (account.readError) return account;
-  if (freshSince && (parseMs(account.fetchedAt) ?? 0) < freshSince) {
-    return { ...account, readError: "No fresh quota reading available" };
+export function readCachedPanel(
+  read = () => window.localStorage.getItem(PANEL_SNAPSHOT_KEY),
+  now = Date.now(),
+): PanelState | null {
+  try {
+    const snapshot = parsePanelSnapshot(JSON.parse(read() ?? "null"), now);
+    if (snapshot?.accounts.length) {
+      const { accounts, models, uiViewState } = snapshot;
+      return { ...INITIAL_STATE, accounts, models, uiViewState };
+    }
+  } catch {
+    // Storage can be denied by the host.
   }
-  if (isExpired(account, now)) return { ...account, readError: "Quota window expired" };
-  return account;
+  return null;
+}
+
+type QuotaHistory = NonNullable<Account["lastKnownQuota"]>;
+
+function newerReading(prior: QuotaHistory["fiveHour"], incoming: QuotaHistory["fiveHour"]) {
+  if (!incoming) return prior;
+  if (!prior) return incoming;
+  return (parseMs(prior.updatedAt) ?? 0) > (parseMs(incoming.updatedAt) ?? 0) ? prior : incoming;
+}
+
+function retainQuota(previous: Account, next: Account): Account {
+  if (next.readError) {
+    const prior = previous.lastKnownQuota;
+    const incoming = next.lastKnownQuota;
+    if (prior?.poolLabel && incoming?.poolLabel && prior.poolLabel !== incoming.poolLabel) {
+      return next;
+    }
+    const fiveHour = newerReading(
+      prior?.fiveHour ??
+        (!previous.readError && previous.fiveHourRemainingPercent !== null
+          ? {
+              remainingPercent: previous.fiveHourRemainingPercent,
+              updatedAt: UNKNOWN_READING_AT,
+              resetsAt: previous.fiveHourResetsAt ?? undefined,
+            }
+          : undefined),
+      incoming?.fiveHour,
+    );
+    const weekly = newerReading(
+      !previous.readError && previous.weeklyRemainingPercent !== null
+        ? {
+            remainingPercent: previous.weeklyRemainingPercent,
+            updatedAt: previous.weeklyReadAt ?? UNKNOWN_READING_AT,
+            resetsAt: previous.weeklyResetsAt ?? undefined,
+          }
+        : prior?.weekly,
+      incoming?.weekly,
+    );
+    const history: QuotaHistory = {
+      poolLabel: incoming?.poolLabel ?? prior?.poolLabel,
+      fiveHour,
+      weekly,
+    };
+    return fiveHour || weekly ? { ...next, lastKnownQuota: history } : next;
+  }
+  if (previous.readError || (parseMs(next.fetchedAt) ?? 0) >= (parseMs(previous.fetchedAt) ?? 0)) {
+    return next;
+  }
+  return {
+    ...next,
+    fiveHourUsedPercent: previous.fiveHourUsedPercent,
+    fiveHourRemainingPercent: previous.fiveHourRemainingPercent,
+    fiveHourResetsAt: previous.fiveHourResetsAt,
+    weeklyUsedPercent: previous.weeklyUsedPercent,
+    weeklyRemainingPercent: previous.weeklyRemainingPercent,
+    weeklyResetsAt: previous.weeklyResetsAt,
+    weeklyReadAt: previous.weeklyReadAt,
+    weeklyLastResetAt: previous.weeklyLastResetAt,
+    effectiveRemainingPercent: previous.effectiveRemainingPercent,
+    lastKnownQuota: previous.lastKnownQuota,
+    fetchedAt: previous.fetchedAt,
+  };
+}
+
+export function mergePanelState(
+  previous: PanelState,
+  next: PanelState,
+  startup = false,
+): PanelState {
+  if (
+    !next.accounts.length &&
+    (next.accountLoadError || next.refreshError || isWorkerRefreshing(next))
+  ) {
+    return {
+      ...next,
+      accounts: previous.accounts,
+      models: Object.keys(next.models).length ? next.models : previous.models,
+      uiViewState: startup ? previous.uiViewState : next.uiViewState,
+    };
+  }
+  const known = new Map(previous.accounts.map((account) => [accountKey(account), account]));
+  return {
+    ...next,
+    accounts: next.accounts.map((account) => {
+      const prior = known.get(accountKey(account));
+      const provider = account.provider;
+      return prior &&
+        previous.settings.providerModels[provider] === next.settings.providerModels[provider]
+        ? retainQuota(prior, account)
+        : account;
+    }),
+  };
+}
+
+export function newestReading(accounts: Account[]): number {
+  let newest = 0;
+  for (const account of accounts) {
+    newest = Math.max(
+      newest,
+      parseMs(account.weeklyReadAt) ?? 0,
+      parseMs(account.lastKnownQuota?.fiveHour?.updatedAt) ?? 0,
+      parseMs(account.lastKnownQuota?.weekly?.updatedAt) ?? 0,
+      parseMs(account.quotaEstimate?.fiveHour?.updatedAt) ?? 0,
+      parseMs(account.quotaEstimate?.weekly?.updatedAt) ?? 0,
+    );
+  }
+  return newest;
 }
 
 export function shouldRefreshForStale(
@@ -195,11 +316,17 @@ export function shouldRefreshForStale(
   now: number,
   staleMs = STALE_FETCH_MS,
 ): boolean {
-  if (accounts.length === 0) return false;
-  return accounts.some((account) => {
-    const fetchedAt = parseMs(account.fetchedAt);
-    return fetchedAt === null || now - fetchedAt > staleMs;
-  });
+  return (
+    accounts.length > 0 &&
+    !accounts.some((account) => {
+      const fetchedAt = parseMs(account.fetchedAt);
+      return !account.readError && fetchedAt !== null && now - fetchedAt < staleMs;
+    })
+  );
+}
+
+function isWorkerRefreshing(state: PanelState): boolean {
+  return Boolean(state.refreshing || state.quotaRefreshing || state.pendingAction === "refresh");
 }
 
 export function findCrossedResets(
@@ -210,14 +337,16 @@ export function findCrossedResets(
   const crossed: string[] = [];
   for (const account of accounts) {
     const key = accountKey(account);
-    const five = parseMs(account.fiveHourResetsAt);
-    if (five !== null && five <= now && account.fiveHourResetsAt) {
-      const token = `${key}:5h:${account.fiveHourResetsAt}`;
+    const fiveReset = account.fiveHourResetsAt ?? account.lastKnownQuota?.fiveHour?.resetsAt;
+    const five = parseMs(fiveReset);
+    if (five !== null && five <= now) {
+      const token = `${key}:5h:${fiveReset}`;
       if (!alreadyTriggered.has(token)) crossed.push(token);
     }
-    const weekly = parseMs(account.weeklyResetsAt);
-    if (weekly !== null && weekly <= now && account.weeklyResetsAt) {
-      const token = `${key}:7d:${account.weeklyResetsAt}`;
+    const weeklyReset = account.weeklyResetsAt ?? account.lastKnownQuota?.weekly?.resetsAt;
+    const weekly = parseMs(weeklyReset);
+    if (weekly !== null && weekly <= now) {
+      const token = `${key}:7d:${weeklyReset}`;
       if (!alreadyTriggered.has(token)) crossed.push(token);
     }
   }
@@ -266,21 +395,21 @@ export async function requestPanelAction(
 }
 
 export function App() {
-  const [panelState, setPanelState] = useState<PanelState>(INITIAL_STATE);
-  const [view, setView] = useState<ViewState>(defaultView);
-  const [loading, setLoading] = useState(true);
+  const [panelState, setPanelState] = useState(() => readCachedPanel() ?? INITIAL_STATE);
+  const [view, setView] = useState(() => sanitizeView(panelState.uiViewState));
+  const [statePending, setStatePending] = useState(true);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const loading = statePending && !panelState.accounts.length;
   const [now, setNow] = useState(() => Date.now());
   const [localBusyAction, setBusyAction] = useState<string | null>(null);
   const busyAction = localBusyAction ?? panelState.pendingAction ?? null;
   const [doneAction, setDoneAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [freshSince, setFreshSince] = useState(0);
-  const [refreshRequested, setRefreshing] = useState(false);
-  const isRefreshing =
-    refreshRequested ||
-    panelState.quotaRefreshing === true ||
-    panelState.pendingAction === "refresh";
+  const [refreshFailure, setRefreshFailure] = useState<string | null>(null);
+  const [passiveRequested, setPassiveRequested] = useState(false);
+  const [manualRequested, setManualRequested] = useState(false);
+  const isRefreshing = passiveRequested || manualRequested || isWorkerRefreshing(panelState);
   const [isVisible, setIsVisible] = useState(() =>
     typeof document === "undefined" ? true : document.visibilityState !== "hidden",
   );
@@ -289,10 +418,11 @@ export function App() {
   const doneTimerRef = useRef<number | null>(null);
   const mounted = useRef(false);
   const viewPendingRef = useRef<ViewState | null>(null);
-  const hydratedRef = useRef(false);
-  const accountsRef = useRef<Account[]>(panelState.accounts);
-  const quotaDeadlineRef = useRef<number>();
-  const refreshInFlightRef = useRef(false);
+  const panelRef = useRef(panelState);
+  const stateRevisionRef = useRef(0);
+  const statePendingRef = useRef(true);
+  const passiveInFlight = useRef(false);
+  const manualInFlight = useRef<"request" | "worker" | null>(null);
   const pendingResetCheckRef = useRef(false);
   const lastAutoRefreshAtRef = useRef(0);
   const triggeredResetsRef = useRef<Set<string>>(new Set());
@@ -305,21 +435,44 @@ export function App() {
     }, 1400);
   }, []);
 
-  const applyServerState = useCallback((next: PanelState, syncView = false) => {
-    setPanelState(next);
+  const applyServerState = useCallback((next: PanelState, startup = false) => {
+    const merged = mergePanelState(panelRef.current, next, startup);
+    panelRef.current = merged;
+    stateRevisionRef.current++;
+    setPanelState(merged);
+    setSettingsReady(true);
+    if (manualInFlight.current === "worker" && !isWorkerRefreshing(merged)) {
+      manualInFlight.current = null;
+      setManualRequested(false);
+    }
     if (document.visibilityState !== "hidden") setNow(Date.now());
-    accountsRef.current = next.accounts;
-    quotaDeadlineRef.current = next.nextQuotaRefreshAt;
     if (
       viewPendingRef.current &&
-      JSON.stringify(next.uiViewState) === JSON.stringify(viewPendingRef.current)
+      JSON.stringify(merged.uiViewState) === JSON.stringify(viewPendingRef.current)
     )
       viewPendingRef.current = null;
-    if (syncView || (!hydratedRef.current && next.uiViewState) || !viewPendingRef.current) {
-      if (next.uiViewState) {
-        setView(sanitizeView(next.uiViewState));
-        hydratedRef.current = true;
+    if (!viewPendingRef.current) setView(sanitizeView(merged.uiViewState));
+    try {
+      if (next.accounts.length) {
+        window.localStorage.setItem(
+          PANEL_SNAPSHOT_KEY,
+          JSON.stringify(
+            createPanelSnapshot({
+              ...merged,
+              uiViewState: viewPendingRef.current ?? merged.uiViewState,
+            }),
+          ),
+        );
+      } else if (
+        !merged.accounts.length &&
+        !next.accountLoadError &&
+        !next.refreshError &&
+        !isWorkerRefreshing(next)
+      ) {
+        window.localStorage.removeItem(PANEL_SNAPSHOT_KEY);
       }
+    } catch {
+      // A live panel can continue without persistent storage.
     }
   }, []);
 
@@ -327,22 +480,28 @@ export function App() {
     async (action: Action, actionId?: string): Promise<PanelState | null> => {
       const plugin = getOrcaPlugin();
       if (!plugin) {
-        setErrorBanner("Orca plugin bridge is unavailable in this window.");
+        const message = "Orca plugin bridge is unavailable in this window.";
+        if (action.type === "refresh") setRefreshFailure(message);
+        else setErrorBanner(message);
         return null;
       }
       if (actionId) setBusyAction(actionId);
       setErrorBanner(null);
+      const revision = stateRevisionRef.current;
       try {
         const next = await requestPanelAction(action.type, () =>
           plugin.request("boop.action", action, { timeoutMs: 120000 }),
         );
         if (!mounted.current) return null;
-        applyServerState(next, action.type === "state");
+        if (revision === stateRevisionRef.current) applyServerState(next);
         if (actionId && !next.pendingAction && document.visibilityState !== "hidden")
           flashDone(actionId);
         return next;
       } catch (err) {
-        if (mounted.current) setErrorBanner(errorMessage(err, action.type));
+        if (mounted.current) {
+          if (action.type === "refresh") setRefreshFailure(errorMessage(err, action.type));
+          else setErrorBanner(errorMessage(err, action.type));
+        }
         return null;
       } finally {
         if (actionId && mounted.current) {
@@ -355,14 +514,17 @@ export function App() {
 
   const requestRefresh = useCallback(
     (source: "manual" | "stale" | "reset", crossedKeys?: string[]) => {
-      if (
-        source !== "manual" &&
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
+      const manual = source === "manual";
+      if (!manual && document.visibilityState === "hidden") {
         return;
       }
-      if (refreshInFlightRef.current) {
+      if (
+        manualInFlight.current ||
+        (!manual &&
+          (passiveInFlight.current ||
+            isWorkerRefreshing(panelRef.current) ||
+            statePendingRef.current))
+      ) {
         if (source === "reset") pendingResetCheckRef.current = true;
         return;
       }
@@ -376,29 +538,45 @@ export function App() {
       if (crossedKeys) {
         // Keep tokens only for windows still present in the current snapshot.
         triggeredResetsRef.current = new Set([
-          ...findCrossedResets(accountsRef.current, currentNow, new Set()),
+          ...findCrossedResets(panelRef.current.accounts, currentNow, new Set()),
           ...crossedKeys,
         ]);
       }
-      // Saving filters can echo an old snapshot, even after a failed refresh.
-      setFreshSince(currentNow - STALE_FETCH_MS);
-      setRefreshing(true);
-      refreshInFlightRef.current = true;
+      setRefreshFailure(null);
+      if (manual) {
+        manualInFlight.current = "request";
+        setManualRequested(true);
+      } else {
+        passiveInFlight.current = true;
+        setPassiveRequested(true);
+      }
       lastAutoRefreshAtRef.current = currentNow;
-      void sendAction({ type: "refresh" }).finally(() => {
-        refreshInFlightRef.current = false;
-        if (!mounted.current) return;
-        setRefreshing(false);
-        if (pendingResetCheckRef.current) {
-          pendingResetCheckRef.current = false;
-          if (typeof document === "undefined" || document.visibilityState !== "hidden") {
-            const ts = Date.now();
-            setNow(ts);
-            const crossed = findCrossedResets(accountsRef.current, ts, triggeredResetsRef.current);
-            if (crossed.length > 0) requestRefresh("reset", crossed);
+      void sendAction(manual ? { type: "refresh", force: true } : { type: "refresh" }).then(
+        (next) => {
+          if (!mounted.current) return;
+          if (manual) {
+            const waiting = next !== null && isWorkerRefreshing(panelRef.current);
+            manualInFlight.current = waiting ? "worker" : null;
+            setManualRequested(waiting);
+          } else {
+            passiveInFlight.current = false;
+            setPassiveRequested(false);
           }
-        }
-      });
+          if (pendingResetCheckRef.current) {
+            pendingResetCheckRef.current = false;
+            if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+              const ts = Date.now();
+              setNow(ts);
+              const crossed = findCrossedResets(
+                panelRef.current.accounts,
+                ts,
+                triggeredResetsRef.current,
+              );
+              if (crossed.length > 0) requestRefresh("reset", crossed);
+            }
+          }
+        },
+      );
     },
     [sendAction],
   );
@@ -411,7 +589,8 @@ export function App() {
         return;
       }
       if (
-        (quotaDeadlineRef.current ?? Infinity) <= currentNow ||
+        (staleMs === PASSIVE_QUOTA_POLL_MS &&
+          (panelRef.current.nextQuotaRefreshAt ?? Infinity) <= currentNow) ||
         shouldRefreshForStale(accounts, currentNow, staleMs)
       ) {
         requestRefresh("stale");
@@ -424,33 +603,38 @@ export function App() {
     mounted.current = true;
     const plugin = getOrcaPlugin();
     if (!plugin) {
-      setLoading(false);
+      statePendingRef.current = false;
+      setStatePending(false);
+      if (panelRef.current.accounts.length) setRefreshFailure("Orca plugin bridge is unavailable.");
       return;
     }
 
     const subscription = plugin.on("boop.changed", (next) => {
       if (!mounted.current) return;
-      applyServerState(next, false);
+      applyServerState(next, statePendingRef.current);
     });
 
+    const revision = stateRevisionRef.current;
     void requestPanelAction("state", () =>
       plugin.request("boop.action", { type: "state" }, { timeoutMs: 60000 }),
     )
       .then((next) => {
         if (!mounted.current) return;
-        applyServerState(next, true);
+        if (revision === stateRevisionRef.current) applyServerState(next, true);
+        statePendingRef.current = false;
         const ts = Date.now();
         setNow(ts);
         if (typeof document === "undefined" || document.visibilityState !== "hidden") {
-          checkAutoRefresh(next.accounts, ts);
+          checkAutoRefresh(panelRef.current.accounts, ts);
         }
       })
       .catch((err) => {
-        if (!mounted.current) return;
-        setErrorBanner(errorMessage(err, "state"));
+        if (!mounted.current || revision !== stateRevisionRef.current) return;
+        setRefreshFailure(errorMessage(err, "state"));
       })
       .finally(() => {
-        if (mounted.current) setLoading(false);
+        statePendingRef.current = false;
+        if (mounted.current) setStatePending(false);
       });
 
     return () => {
@@ -468,7 +652,7 @@ export function App() {
       if (visible) {
         const ts = Date.now();
         setNow(ts);
-        checkAutoRefresh(accountsRef.current, ts);
+        checkAutoRefresh(panelRef.current.accounts, ts);
       }
     };
 
@@ -476,7 +660,7 @@ export function App() {
       if (document.visibilityState === "hidden") return;
       const ts = Date.now();
       setNow(ts);
-      checkAutoRefresh(accountsRef.current, ts);
+      checkAutoRefresh(panelRef.current.accounts, ts);
     };
 
     document.addEventListener("visibilitychange", handleVisibility);
@@ -492,7 +676,7 @@ export function App() {
       if (document.visibilityState === "hidden") return;
       const ts = Date.now();
       setNow(ts);
-      checkAutoRefresh(accountsRef.current, ts, PASSIVE_QUOTA_POLL_MS);
+      checkAutoRefresh(panelRef.current.accounts, ts, PASSIVE_QUOTA_POLL_MS);
     };
     // A reset can fall between a render and this effect.
     const ts = Date.now();
@@ -587,19 +771,23 @@ export function App() {
     );
   }, [persistView, view]);
 
-  // Hide frozen snapshots if the worker misses its scheduled check. No panel polling.
-  const cutoff = Math.max(
-    freshSince,
-    now - panelState.settings.pollIntervalMinutes * 60_000 - STALE_FETCH_MS,
-  );
-  const displayAccounts = useMemo(
-    () => panelState.accounts.map((account) => displayAccount(account, cutoff, now)),
-    [panelState.accounts, cutoff, now],
-  );
+  const newest = newestReading(panelState.accounts);
+  const ageMinutes = Math.max(0, Math.floor((now - newest) / 60_000));
+  const ageLabel = newest
+    ? ageMinutes < 1
+      ? "Updated just now"
+      : `Updated ${ageMinutes < 60 ? `${ageMinutes}m` : `${Math.floor(ageMinutes / 60)}h`} ago`
+    : panelState.accounts.length > 0
+      ? "Reading age unknown"
+      : null;
+  const refreshError = refreshFailure ?? panelState.refreshError;
+  const autoSwitch = settingsReady
+    ? ({ role: "switch", "aria-checked": panelState.settings.autoBoopEnabled } as const)
+    : {};
 
   const { heroes, ranks, totalIdleCount } = useMemo(
-    () => computeProviderHeroes(displayAccounts, panelState.settings, now),
-    [displayAccounts, panelState.settings, now],
+    () => computeProviderHeroes(panelState.accounts, panelState.settings, now),
+    [panelState.accounts, panelState.settings, now],
   );
 
   const providers = useMemo(() => heroes.map((entry) => entry.provider), [heroes]);
@@ -630,9 +818,9 @@ export function App() {
   const exploration = useMemo(
     () =>
       !loading && effectiveProviderFilter
-        ? explore(displayAccounts, view, panelState.settings, now)
+        ? explore(panelState.accounts, view, panelState.settings, now)
         : null,
-    [loading, effectiveProviderFilter, displayAccounts, view, panelState.settings, now],
+    [loading, effectiveProviderFilter, panelState.accounts, view, panelState.settings, now],
   );
 
   const staleConfiguredModels = useMemo(() => {
@@ -696,7 +884,7 @@ export function App() {
     view.sortBy !== "priority";
 
   const renderEmptyAccounts = () => {
-    const hasLoadError = Boolean(panelState.accountLoadError || errorBanner);
+    const hasLoadError = Boolean(panelState.accountLoadError || errorBanner || refreshError);
     return (
       <div class="rounded-[16px] border border-line bg-surface-card px-[14px] py-[20px] text-center">
         <p class="text-[13px] font-medium text-ink">
@@ -704,12 +892,12 @@ export function App() {
         </p>
         <p class="mt-[4px] text-[12px] text-ink-muted">
           {hasLoadError
-            ? panelState.accountLoadError || "Try Refresh Quotas again."
+            ? panelState.accountLoadError || refreshError || "Try Refresh Quotas again."
             : "Sign in to Codex, Claude Code, or Google Antigravity in Orca, then refresh."}
         </p>
         <button
           type="button"
-          disabled={isRefreshing}
+          disabled={manualRequested}
           onClick={handleRefresh}
           class="boop-press mt-[12px] inline-flex min-h-[34px] items-center gap-[6px] rounded-[10px] bg-brand px-[12px] py-[6px] text-[12px] font-semibold text-brand-fg hover:bg-brand-hover disabled:opacity-60"
         >
@@ -746,14 +934,19 @@ export function App() {
           <div class="flex shrink-0 items-center gap-[6px]">
             <button
               type="button"
-              role="switch"
-              aria-checked={panelState.settings.autoBoopEnabled}
+              {...autoSwitch}
               aria-label="Toggle background auto-boop"
-              disabled={busyAction === "toggleAuto"}
+              disabled={!settingsReady || busyAction === "toggleAuto"}
               onClick={handleToggleAutoBoop}
-              title={panelState.settings.autoBoopEnabled ? "Auto-Boop enabled" : "Auto-Boop paused"}
+              title={
+                !settingsReady
+                  ? "Waiting for settings"
+                  : panelState.settings.autoBoopEnabled
+                    ? "Auto-Boop enabled"
+                    : "Auto-Boop paused"
+              }
               class={`boop-press inline-flex h-[30px] items-center gap-[5px] rounded-full border px-[8px] text-[12px] font-medium ${
-                panelState.settings.autoBoopEnabled
+                settingsReady && panelState.settings.autoBoopEnabled
                   ? "border-brand/50 bg-brand-soft text-brand"
                   : "border-line bg-surface-muted text-ink-muted"
               }`}
@@ -761,7 +954,7 @@ export function App() {
               <span
                 aria-hidden="true"
                 class={`h-[7px] w-[7px] rounded-full ${
-                  panelState.settings.autoBoopEnabled ? "bg-brand" : "bg-ink-muted"
+                  settingsReady && panelState.settings.autoBoopEnabled ? "bg-brand" : "bg-ink-muted"
                 }`}
               />
               <span>Auto</span>
@@ -771,7 +964,7 @@ export function App() {
               type="button"
               aria-label="Refresh quotas"
               title="Refresh quotas"
-              disabled={isRefreshing}
+              disabled={manualRequested}
               onClick={handleRefresh}
               class="boop-press inline-flex h-[30px] w-[30px] items-center justify-center rounded-[10px] border border-line bg-surface text-ink-muted hover:text-ink disabled:opacity-60"
             >
@@ -782,6 +975,7 @@ export function App() {
               type="button"
               aria-label="Open settings"
               title="Settings & OS scheduler"
+              disabled={!settingsReady}
               onClick={() => setSettingsOpen(true)}
               class="boop-press inline-flex h-[30px] w-[30px] items-center justify-center rounded-[10px] border border-line bg-surface text-ink-muted hover:text-ink"
             >
@@ -789,6 +983,26 @@ export function App() {
             </button>
           </div>
         </div>
+
+        {panelState.accounts.length > 0 &&
+        (ageLabel || isRefreshing || statePending || refreshError) ? (
+          <div class="mt-[5px] flex flex-wrap items-baseline gap-x-[6px] text-[11px] text-ink-muted">
+            <span role="status">
+              {[ageLabel, isRefreshing || statePending ? "Refreshing…" : null, refreshError]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+            {refreshError && !manualRequested ? (
+              <button
+                type="button"
+                class="font-semibold text-ink underline"
+                onClick={handleRefresh}
+              >
+                Retry
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {totalIdleCount > 0 || isBoopingAll || justBoopedAll ? (
           <div class="mt-[10px]">
@@ -841,7 +1055,7 @@ export function App() {
             </div>
             <button
               type="button"
-              disabled={isRefreshing}
+              disabled={manualRequested}
               onClick={handleRefresh}
               class="boop-press shrink-0 rounded-[8px] border border-warn/40 px-[8px] py-[3px] text-[12px] font-semibold text-warn disabled:opacity-60"
             >
@@ -861,6 +1075,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
+              disabled={!settingsReady}
               class="boop-press shrink-0 rounded-[8px] border border-warn/40 px-[8px] py-[3px] text-[12px] font-semibold text-warn"
             >
               Update

@@ -1,5 +1,5 @@
 // src/main.ts
-import path6 from "node:path";
+import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/shared/protocol.ts
@@ -24,6 +24,139 @@ var defaultView = {
   groupBy: "none",
   sortBy: "priority"
 };
+var PANEL_SNAPSHOT_VERSION = 1;
+var PANEL_SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1e3;
+function invalidSnapshot() {
+  throw new TypeError("Invalid panel snapshot");
+}
+function record(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalidSnapshot();
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return invalidSnapshot();
+  return value;
+}
+function fields(schema) {
+  return (value) => {
+    const input = record(value);
+    const output = {};
+    for (const key in schema) {
+      const field = schema[key](Object.hasOwn(input, key) ? input[key] : void 0);
+      if (field !== void 0) output[key] = field;
+    }
+    return output;
+  };
+}
+var text = (value) => typeof value === "string" ? value : invalidSnapshot();
+var bool = (value) => typeof value === "boolean" ? value : invalidSnapshot();
+var finite = (value) => typeof value === "number" && Number.isFinite(value) ? value : invalidSnapshot();
+var percent = (value) => {
+  const number = finite(value);
+  return number >= 0 && number <= 100 ? number : invalidSnapshot();
+};
+var isoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+var date = (value) => {
+  const timestamp = text(value);
+  return isoTimestamp.test(timestamp) && Number.isFinite(Date.parse(timestamp)) ? timestamp : invalidSnapshot();
+};
+var optional = (read) => (value) => value === void 0 ? void 0 : read(value);
+var nullable = (read) => (value) => value === null ? null : read(value);
+var array = (read) => (value) => Array.isArray(value) ? Array.from(value, read) : invalidSnapshot();
+var oneOf = (choices) => (value) => choices.find((choice) => choice === value) ?? invalidSnapshot();
+var nullablePercent = nullable(percent);
+var nullableDate = nullable(date);
+var strings = array(text);
+var quotaWindowFields = {
+  fiveHourRemainingPercent: nullablePercent,
+  fiveHourResetsAt: nullableDate,
+  weeklyRemainingPercent: nullablePercent,
+  weeklyResetsAt: nullableDate
+};
+var readModelPool = fields({
+  ...quotaWindowFields,
+  poolId: text,
+  label: text,
+  models: strings
+});
+var readHistoricalWindow = fields({
+  remainingPercent: percent,
+  updatedAt: date,
+  resetsAt: optional(date)
+});
+var historicalWindowFields = {
+  fiveHour: optional(readHistoricalWindow),
+  weekly: optional(readHistoricalWindow)
+};
+var readAccount = fields({
+  ...quotaWindowFields,
+  provider: text,
+  accountId: text,
+  label: text,
+  email: optional(text),
+  isActiveInOrca: bool,
+  fiveHourUsedPercent: nullablePercent,
+  weeklyUsedPercent: nullablePercent,
+  weeklyReadAt: optional(date),
+  weeklyLastResetAt: optional(date),
+  effectiveRemainingPercent: nullablePercent,
+  lastKnownQuota: optional(
+    fields({ ...historicalWindowFields, poolLabel: optional(text) })
+  ),
+  quotaEstimate: optional(fields(historicalWindowFields)),
+  modelPools: optional(array(readModelPool)),
+  availableModels: strings,
+  fetchedAt: date,
+  readError: optional(text),
+  isShared: bool,
+  excludedFromAutoBoop: bool,
+  customNote: optional(text),
+  needsCheck: optional(bool),
+  cooldownUntil: optional(finite)
+});
+var readView = fields({
+  providers: strings,
+  model: text,
+  statuses: array(oneOf(statuses)),
+  search: text,
+  groupBy: oneOf(groups),
+  sortBy: oneOf(sorts)
+});
+var readAccounts = array(readAccount);
+function readModels(value) {
+  const models = {};
+  for (const [provider, catalog] of Object.entries(record(value))) {
+    if (Object.hasOwn(Object.prototype, provider) || provider === "prototype" || provider === "profileDir" || provider === "workspaceAccountId")
+      continue;
+    models[provider] = strings(catalog);
+  }
+  return models;
+}
+function createPanelSnapshot(state, now = Date.now()) {
+  if (!Number.isSafeInteger(now) || now < 0) return invalidSnapshot();
+  return {
+    version: PANEL_SNAPSHOT_VERSION,
+    savedAt: now,
+    accounts: readAccounts(state.accounts),
+    models: readModels(state.models),
+    uiViewState: readView(state.uiViewState)
+  };
+}
+function parsePanelSnapshot(value, now = Date.now()) {
+  try {
+    const input = record(value);
+    const savedAt = finite(input.savedAt);
+    if (input.version !== PANEL_SNAPSHOT_VERSION || !Number.isSafeInteger(now) || !Number.isSafeInteger(savedAt) || savedAt < 0 || savedAt > now || now - savedAt >= PANEL_SNAPSHOT_TTL_MS)
+      return null;
+    return {
+      version: PANEL_SNAPSHOT_VERSION,
+      savedAt,
+      accounts: readAccounts(input.accounts),
+      models: readModels(input.models),
+      uiViewState: readView(input.uiViewState)
+    };
+  } catch {
+    return null;
+  }
+}
 
 // src/core/guard.ts
 var IDLE_RESET_THRESHOLD_MS = 299 * 6e4;
@@ -79,7 +212,7 @@ function shouldBoop(account, settings, now, options = {}) {
     return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
   const idle = isUnstarted(account, now);
-  const record = options.record;
+  const record2 = options.record;
   const cooldownMs = settings.cooldownMinutes * 6e4;
   if (!idle) {
     return { eligible: false, reason: "not_idle", cycleKey };
@@ -87,7 +220,7 @@ function shouldBoop(account, settings, now, options = {}) {
   if (!isFreshWeeklyQuota(account, now)) {
     return { eligible: false, reason: "unreadable_quota", cycleKey };
   }
-  if (account.needsCheck || record?.needsCheck) {
+  if (account.needsCheck || record2?.needsCheck) {
     return { eligible: false, reason: "needs_check", cycleKey };
   }
   if (account.weeklyRemainingPercent === null && (account.lastKnownQuota?.weekly || account.weeklyLastResetAt)) {
@@ -111,15 +244,15 @@ function shouldBoop(account, settings, now, options = {}) {
   if (typeof account.cooldownUntil === "number" && account.cooldownUntil > now) {
     return { eligible: false, reason: "cooldown", cycleKey };
   }
-  if (record) {
-    const elapsed = now - record.lastBoopAt;
+  if (record2) {
+    const elapsed = now - record2.lastBoopAt;
     if (elapsed < cooldownMs) {
       return { eligible: false, reason: "cooldown", cycleKey };
     }
-    if (record.recoveryAttemptedAt === record.lastBoopAt) {
+    if (record2.recoveryAttemptedAt === record2.lastBoopAt) {
       return { eligible: false, reason: "needs_check", cycleKey };
     }
-    if (record.lastCycleKey === cycleKey && !isRecoveryPending(record)) {
+    if (record2.lastCycleKey === cycleKey && !isRecoveryPending(record2)) {
       return {
         eligible: false,
         reason: cycleKey === "idle" ? "needs_check" : "already_booped_cycle",
@@ -129,28 +262,28 @@ function shouldBoop(account, settings, now, options = {}) {
   }
   return { eligible: true, reason: "ok", cycleKey };
 }
-function isRecoveryPending(record) {
-  return !!record && !record.needsCheck && record.recoveryAttemptedAt !== void 0 && record.recoveryAttemptedAt > record.lastBoopAt;
+function isRecoveryPending(record2) {
+  return !!record2 && !record2.needsCheck && record2.recoveryAttemptedAt !== void 0 && record2.recoveryAttemptedAt > record2.lastBoopAt;
 }
-function reconcileNeedsCheck(account, record, now, cooldownMinutes) {
-  if (!record) return void 0;
-  if (!isReadableQuota(account)) return record;
+function reconcileNeedsCheck(account, record2, now, cooldownMinutes) {
+  if (!record2) return void 0;
+  if (!isReadableQuota(account)) return record2;
   if (!isUnstarted(account, now)) {
     return {
-      lastBoopAt: record.lastBoopAt,
+      lastBoopAt: record2.lastBoopAt,
       lastCycleKey: parseMs(account.fiveHourResetsAt) === null ? "active" : deriveCycleKey(account, now),
       needsCheck: false
     };
   }
   const cooldownMs = cooldownMinutes * 6e4;
-  if (isRecoveryPending(record)) return record;
-  if (record.needsCheck && now - record.lastBoopAt >= 2 * cooldownMs && (record.recoveryAttemptedAt === void 0 || record.recoveryAttemptedAt < record.lastBoopAt)) {
-    return { ...record, needsCheck: false, recoveryAttemptedAt: now };
+  if (isRecoveryPending(record2)) return record2;
+  if (record2.needsCheck && now - record2.lastBoopAt >= 2 * cooldownMs && (record2.recoveryAttemptedAt === void 0 || record2.recoveryAttemptedAt < record2.lastBoopAt)) {
+    return { ...record2, needsCheck: false, recoveryAttemptedAt: now };
   }
-  if (!record.needsCheck && (record.recoveryAttemptedAt === record.lastBoopAt || record.lastCycleKey === "idle" || record.lastCycleKey === deriveCycleKey(account, now)) && now - record.lastBoopAt >= cooldownMs) {
-    return { ...record, needsCheck: true };
+  if (!record2.needsCheck && (record2.recoveryAttemptedAt === record2.lastBoopAt || record2.lastCycleKey === "idle" || record2.lastCycleKey === deriveCycleKey(account, now)) && now - record2.lastBoopAt >= cooldownMs) {
+    return { ...record2, needsCheck: true };
   }
-  return record;
+  return record2;
 }
 function recordBoopAttempt(cycleKey, now, previous) {
   const recovered = previous?.recoveryAttemptedAt !== void 0 && previous.recoveryAttemptedAt >= previous.lastBoopAt;
@@ -169,8 +302,8 @@ function parseClockMinutes(hhmm) {
 function isWithinActiveHours(now, start, end) {
   const startMin = parseClockMinutes(start);
   const endMin = parseClockMinutes(end);
-  const date = new Date(now);
-  const current = date.getHours() * 60 + date.getMinutes();
+  const date2 = new Date(now);
+  const current = date2.getHours() * 60 + date2.getMinutes();
   if (startMin <= endMin) {
     return current >= startMin && current <= endMin;
   }
@@ -1265,8 +1398,8 @@ function computePercentPair(usedPercent2) {
 function epochToIso(value, unit) {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
   const ms = unit === "s" ? value * 1e3 : value;
-  const date = new Date(ms);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  const date2 = new Date(ms);
+  return Number.isNaN(date2.getTime()) ? null : date2.toISOString();
 }
 function parseUpdatedAtMs(value) {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -1744,8 +1877,8 @@ async function isOsScheduleEnabled(deps = {}) {
     }
     if (platform === "darwin") {
       const plistPath = path3.join(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
-      const text = await readText(plistPath);
-      return text.includes(LAUNCHD_LABEL);
+      const text2 = await readText(plistPath);
+      return text2.includes(LAUNCHD_LABEL);
     }
     const crontab = await run("crontab", ["-l"]);
     return crontab.split(/\r?\n/).some(isBloopieCronLine);
@@ -1754,12 +1887,382 @@ async function isOsScheduleEnabled(deps = {}) {
   }
 }
 
+// src/core/panel-cache.ts
+import { readFile as readFile4 } from "node:fs/promises";
+import path4 from "node:path";
+var MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1e3;
+var CACHE_FILE = "panel-cache.json";
+var pendingWrites = /* @__PURE__ */ new Map();
+function freshModelTimes(value, snapshot, now) {
+  const times = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return times;
+  for (const [provider, time] of Object.entries(value)) {
+    if (Object.hasOwn(snapshot.models, provider) && typeof time === "number" && Number.isSafeInteger(time) && time >= 0 && time <= snapshot.savedAt && now - time < MODEL_CATALOG_TTL_MS)
+      times[provider] = time;
+  }
+  return times;
+}
+async function loadPanelCache(stateDir, now) {
+  try {
+    const raw = JSON.parse(await readFile4(path4.join(stateDir, CACHE_FILE), "utf8"));
+    const readAt = now ?? Date.now();
+    const snapshot = parsePanelSnapshot(raw, readAt);
+    if (!snapshot) return null;
+    return {
+      ...snapshot,
+      modelFetchedAt: freshModelTimes(raw.modelFetchedAt, snapshot, readAt)
+    };
+  } catch {
+    return null;
+  }
+}
+async function savePanelCache(stateDir, snapshot, modelFetchedAt = {}) {
+  const clean = parsePanelSnapshot(snapshot, snapshot.savedAt);
+  if (!clean) throw new TypeError("Invalid panel snapshot");
+  const file = path4.resolve(stateDir, CACHE_FILE);
+  const payload = {
+    ...clean,
+    modelFetchedAt: freshModelTimes(modelFetchedAt, clean, clean.savedAt)
+  };
+  const previous = pendingWrites.get(file);
+  const write = () => atomicWriteJson(file, payload);
+  const current = previous ? previous.then(write, write) : write();
+  pendingWrites.set(file, current);
+  try {
+    await current;
+  } finally {
+    if (pendingWrites.get(file) === current) pendingWrites.delete(file);
+  }
+}
+
+// src/core/quota-refresh.ts
+var PASSIVE_FRESH_MS = 2 * 6e4;
+function newestQuotaReadingAt(account) {
+  return Math.max(
+    parseMs(account.weeklyReadAt) ?? -Infinity,
+    parseMs(account.lastKnownQuota?.weekly?.updatedAt) ?? -Infinity,
+    parseMs(account.lastKnownQuota?.fiveHour?.updatedAt) ?? -Infinity
+  );
+}
+function crossedQuotaReset(account, now) {
+  const weeklyReadAt = parseMs(account.weeklyReadAt) ?? parseMs(account.lastKnownQuota?.weekly?.updatedAt) ?? -Infinity;
+  const fiveHourReadAt = parseMs(account.lastKnownQuota?.fiveHour?.updatedAt) ?? weeklyReadAt;
+  const crossed = (value, readAt) => {
+    const reset = parseMs(value);
+    return reset !== null && reset > readAt && reset <= now;
+  };
+  return crossed(account.weeklyResetsAt ?? account.lastKnownQuota?.weekly?.resetsAt, weeklyReadAt) || crossed(account.weeklyLastResetAt, weeklyReadAt) || crossed(account.fiveHourResetsAt ?? account.lastKnownQuota?.fiveHour?.resetsAt, fiveHourReadAt);
+}
+function nextQuotaResetAt(account, now) {
+  if (crossedQuotaReset(account, now)) return now;
+  const fiveHourReset = parseMs(account.fiveHourResetsAt) ?? Infinity;
+  const weeklyReset = parseMs(account.weeklyResetsAt) ?? Infinity;
+  return Math.min(
+    fiveHourReset > now ? fiveHourReset : Infinity,
+    weeklyReset > now ? weeklyReset : Infinity
+  );
+}
+function shouldRevalidateQuota(accounts, now = Date.now()) {
+  let newest = -Infinity;
+  for (const account of accounts) {
+    if (crossedQuotaReset(account, now)) return true;
+    newest = Math.max(newest, newestQuotaReadingAt(account));
+  }
+  return now - newest >= PASSIVE_FRESH_MS;
+}
+function selectQuotaProbeCandidates(candidates, mode, now = Date.now()) {
+  if (mode === "passive" && !shouldRevalidateQuota(
+    candidates.map(({ account }) => account),
+    now
+  ))
+    return [];
+  return candidates.filter(({ account, attempt }) => {
+    const crossed = crossedQuotaReset(account, now);
+    const inCooldown = (attempt?.retryAt ?? 0) > now;
+    const stale = now - newestQuotaReadingAt(account) >= PASSIVE_FRESH_MS;
+    if (mode === "keep-warm") return !inCooldown && (stale || crossed);
+    const due = quotaRefreshAt(account) <= now;
+    if (mode === "passive") {
+      return !inCooldown && (crossed || due && (stale || account.weeklyReadAt !== void 0));
+    }
+    return account.isActiveInOrca || stale || due || crossed;
+  });
+}
+function quotaRefreshAt(account, attempt) {
+  const readAt = parseMs(account.weeklyReadAt);
+  const deadline = readAt === null ? 0 : Math.min(readAt + WEEKLY_READING_MAX_AGE_MS, parseMs(account.weeklyResetsAt) ?? Infinity);
+  return Math.max(deadline, attempt?.retryAt ?? 0);
+}
+function quotaAttemptAfter(now, foundWeekly, previous) {
+  if (foundWeekly) return { failures: 0, retryAt: now + 6e4 };
+  const failures = (previous?.failures ?? 0) + 1;
+  return { failures, retryAt: now + (failures === 1 ? 30 : 120) * 6e4 };
+}
+
+// src/core/probe-pool.ts
+var DEFAULT_PROBE_CONCURRENCY = 3;
+async function runQuotaProbePool(candidates, options) {
+  const now = options.now ?? Date.now();
+  const queue = candidates.map((candidate) => ({
+    candidate,
+    active: Number(candidate.account.isActiveInOrca),
+    resetAt: nextQuotaResetAt(candidate.account, now),
+    readAt: newestQuotaReadingAt(candidate.account)
+  }));
+  queue.sort((a, b) => b.active - a.active || a.resetAt - b.resetAt || a.readAt - b.readAt);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < queue.length && !options.isStopped?.()) {
+      const { candidate } = queue[cursor++];
+      try {
+        if (await options.run(candidate) && !options.isStopped?.()) {
+          await options.onSuccess?.(candidate);
+        }
+      } catch {
+        if (!options.isStopped?.()) {
+          try {
+            await options.onError?.(candidate);
+          } catch {
+          }
+        }
+      }
+    }
+  }
+  const limit = options.concurrency === 4 ? 4 : DEFAULT_PROBE_CONCURRENCY;
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
+}
+
+// src/core/scheduler.ts
+function shouldStaggerBoop(account, accounts, ledger, now, staggeredBoopMinutes) {
+  if (account.isShared || staggeredBoopMinutes <= 0) return false;
+  const cutoff = now - staggeredBoopMinutes * 6e4;
+  return accounts.some((other) => {
+    if (other.provider !== account.provider || other.isShared || other.accountId === account.accountId)
+      return false;
+    const record2 = ledger[accountKey(other)];
+    return !!record2 && record2.lastBoopAt > cutoff;
+  });
+}
+var MAX_TIMEOUT_MS = 2147483647;
+var KEEP_WARM_INTERVAL_MS = 7.5 * 6e4;
+var KEEP_WARM_POLL_GAP_MS = 6e4;
+function computeNextTargets(accounts, settings, now) {
+  const bufferMs = settings.postResetBufferMinutes * 6e4;
+  const targets = [];
+  for (const account of accounts) {
+    if (account.excludedFromAutoBoop || account.readError) continue;
+    const candidates = [];
+    const fiveMs = parseMs(account.fiveHourResetsAt);
+    if (fiveMs !== null && fiveMs > now && fiveMs - now < IDLE_RESET_THRESHOLD_MS && account.fiveHourResetsAt) {
+      candidates.push({ iso: account.fiveHourResetsAt, fireAt: fiveMs + bufferMs });
+    }
+    const weeklyMs = parseMs(account.weeklyResetsAt);
+    if (weeklyMs !== null && weeklyMs > now && account.weeklyResetsAt && account.weeklyRemainingPercent !== null && account.weeklyRemainingPercent <= settings.autoBoopMinWeeklyPercent) {
+      candidates.push({ iso: account.weeklyResetsAt, fireAt: weeklyMs + bufferMs });
+    }
+    if (candidates.length === 0) continue;
+    candidates.sort((a, b) => a.fireAt - b.fireAt);
+    const earliest = candidates[0];
+    targets.push({ key: accountKey(account), targetIso: earliest.iso, fireAt: earliest.fireAt });
+  }
+  return targets.sort((a, b) => a.fireAt - b.fireAt);
+}
+var DynamicScheduler = class {
+  now;
+  setTimeoutFn;
+  clearTimeoutFn;
+  setIntervalFn;
+  clearIntervalFn;
+  onDue;
+  onPoll;
+  onKeepWarm;
+  isKeepWarmBusy;
+  settings;
+  accounts = [];
+  timers = /* @__PURE__ */ new Map();
+  pending = /* @__PURE__ */ new Map();
+  pollHandle = null;
+  nextPollAt = Infinity;
+  keepWarmHandle = null;
+  keepWarmRunning = false;
+  retries = /* @__PURE__ */ new Map();
+  armedSignature = "";
+  lastCheckAt;
+  stopped = false;
+  constructor(settings, deps, initialLastCheckAt) {
+    this.settings = settings;
+    this.now = deps.now ?? (() => Date.now());
+    this.setTimeoutFn = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
+    this.setIntervalFn = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
+    this.clearIntervalFn = deps.clearIntervalFn ?? ((handle) => clearInterval(handle));
+    this.onDue = deps.onDue;
+    this.onPoll = deps.onPoll;
+    this.onKeepWarm = deps.onKeepWarm;
+    this.isKeepWarmBusy = deps.isKeepWarmBusy;
+    this.lastCheckAt = initialLastCheckAt ?? this.now();
+  }
+  update(settings, accounts) {
+    const changePoll = this.pollHandle === null || settings.pollIntervalMinutes !== this.settings.pollIntervalMinutes;
+    this.settings = settings;
+    this.accounts = accounts;
+    if (this.stopped) return;
+    if (changePoll) this.armPoll();
+    if (this.onKeepWarm && this.keepWarmHandle === null) {
+      this.keepWarmHandle = this.setIntervalFn(() => void this.keepWarm(), KEEP_WARM_INTERVAL_MS);
+    }
+    this.armTargets();
+  }
+  awaitingVerification(key) {
+    const target = this.pending.get(key);
+    const now = this.now();
+    return this.retries.has(key) || !!target && target.fireAt > now && Date.parse(target.targetIso) <= now;
+  }
+  markChecked(at = this.now()) {
+    this.lastCheckAt = at;
+  }
+  async onWakeEvent() {
+    if (this.stopped) return false;
+    const now = this.now();
+    const pollMs = this.settings.pollIntervalMinutes * 6e4;
+    if (now - this.lastCheckAt < pollMs) return false;
+    this.lastCheckAt = now;
+    await this.onPoll({
+      reason: "wake",
+      inActiveHours: isWithinActiveHours(
+        now,
+        this.settings.activeHoursStart,
+        this.settings.activeHoursEnd
+      )
+    });
+    return true;
+  }
+  stop() {
+    this.stopped = true;
+    this.clearTargets();
+    if (this.pollHandle !== null) {
+      this.clearIntervalFn(this.pollHandle);
+      this.pollHandle = null;
+    }
+    if (this.keepWarmHandle !== null) {
+      this.clearIntervalFn(this.keepWarmHandle);
+      this.keepWarmHandle = null;
+    }
+  }
+  armPoll() {
+    if (this.pollHandle !== null) {
+      this.clearIntervalFn(this.pollHandle);
+      this.pollHandle = null;
+    }
+    const pollMs = this.settings.pollIntervalMinutes * 6e4;
+    this.nextPollAt = this.now() + pollMs;
+    this.pollHandle = this.setIntervalFn(() => {
+      if (this.stopped) return;
+      const now = this.now();
+      this.nextPollAt = now + pollMs;
+      this.lastCheckAt = now;
+      void this.onPoll({
+        reason: "poll",
+        inActiveHours: isWithinActiveHours(
+          now,
+          this.settings.activeHoursStart,
+          this.settings.activeHoursEnd
+        )
+      });
+    }, pollMs);
+  }
+  async keepWarm() {
+    const now = this.now();
+    if (this.stopped || !this.onKeepWarm || this.keepWarmRunning || !isWithinActiveHours(now, this.settings.activeHoursStart, this.settings.activeHoursEnd) || this.nextPollAt - now <= KEEP_WARM_POLL_GAP_MS || now - this.lastCheckAt <= KEEP_WARM_POLL_GAP_MS || this.isKeepWarmBusy?.())
+      return;
+    this.keepWarmRunning = true;
+    try {
+      await this.onKeepWarm();
+    } catch {
+    } finally {
+      this.keepWarmRunning = false;
+    }
+  }
+  clearTargets() {
+    for (const handle of this.timers.values()) {
+      this.clearTimeoutFn(handle);
+    }
+    this.timers.clear();
+    this.armedSignature = "";
+  }
+  armTargets() {
+    if (!this.settings.autoBoopEnabled) {
+      this.clearTargets();
+      this.retries.clear();
+      this.pending.clear();
+      return;
+    }
+    const targets = computeNextTargets(this.accounts, this.settings, this.now());
+    const now = this.now();
+    for (const [key, target] of this.pending) {
+      if (Date.parse(target.targetIso) > now || target.fireAt <= now) this.pending.delete(key);
+    }
+    for (const target of targets)
+      if (!this.pending.has(target.key)) this.pending.set(target.key, target);
+    const signature = [...this.pending.values(), ...this.retries.values()].sort((a, b) => a.key.localeCompare(b.key)).map((target) => `${target.key}|${target.targetIso}|${target.fireAt}`).join(";");
+    const nowForVerification = this.now();
+    const needsVerificationRearm = [...this.pending.values()].some(
+      (target) => Date.parse(target.targetIso) <= nowForVerification && target.fireAt > nowForVerification
+    );
+    if (!needsVerificationRearm && signature === this.armedSignature && this.timers.size === this.pending.size + this.retries.size)
+      return;
+    this.clearTargets();
+    this.armedSignature = signature;
+    for (const target of this.pending.values())
+      if (!this.retries.has(target.key)) this.scheduleTarget(target, false);
+    for (const retry of this.retries.values()) this.scheduleTarget(retry, true);
+  }
+  scheduleTarget(target, isRetry) {
+    const existing = this.timers.get(target.key);
+    if (existing !== void 0) this.clearTimeoutFn(existing);
+    const delay2 = Math.max(0, target.fireAt - this.now());
+    if (delay2 > MAX_TIMEOUT_MS) {
+      const handle2 = this.setTimeoutFn(() => {
+        if (!this.stopped) this.scheduleTarget(target, isRetry);
+      }, MAX_TIMEOUT_MS);
+      this.timers.set(target.key, handle2);
+      return;
+    }
+    const handle = this.setTimeoutFn(() => {
+      this.timers.delete(target.key);
+      this.pending.delete(target.key);
+      if (this.stopped) return;
+      void this.fireTarget(target, isRetry);
+    }, delay2);
+    this.timers.set(target.key, handle);
+  }
+  async fireTarget(target, isRetry) {
+    const now = this.now();
+    this.lastCheckAt = now;
+    const inActiveHours = isWithinActiveHours(
+      now,
+      this.settings.activeHoursStart,
+      this.settings.activeHoursEnd
+    );
+    if (isRetry) this.retries.delete(target.key);
+    const outcome = await this.onDue(target, { isRetry, inActiveHours });
+    if (this.stopped) return;
+    if (outcome === "retry" && !isRetry) {
+      const retryDelayMs = 2 * 6e4;
+      const retry = { ...target, fireAt: this.now() + retryDelayMs };
+      this.retries.set(target.key, retry);
+      this.scheduleTarget(retry, true);
+      return;
+    }
+  }
+};
+
 // src/providers/orca-cli.ts
 import { execFile as execFile2 } from "node:child_process";
 import { constants, realpathSync, statSync } from "node:fs";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import os2 from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 // src/providers/snapshot-builder.ts
@@ -1947,31 +2450,31 @@ function buildProviderSnapshots(options) {
 
 // src/providers/orca-cli.ts
 var DEFAULT_CLI_TIMEOUT_MS = 2e4;
-var DEFAULT_LIST_CACHE_TTL_MS = 2e3;
+var DEFAULT_LIST_CACHE_TTL_MS = 5e3;
 var MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 function isVaultPath(targetPath) {
-  const segments = path4.normalize(targetPath).split(/[\\/]+/);
+  const segments = path5.normalize(targetPath).split(/[\\/]+/);
   return segments.some((segment) => segment.toLowerCase() === "vault");
 }
 function resolvePathInside(baseDir, ...segments) {
   if (!baseDir || segments.some((s) => !s || s.includes("\0"))) return null;
-  const resolvedBase = path4.resolve(baseDir);
-  const resolvedTarget = path4.resolve(resolvedBase, ...segments);
-  const relative = path4.relative(resolvedBase, resolvedTarget);
-  if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) return null;
+  const resolvedBase = path5.resolve(baseDir);
+  const resolvedTarget = path5.resolve(resolvedBase, ...segments);
+  const relative = path5.relative(resolvedBase, resolvedTarget);
+  if (!relative || relative.startsWith("..") || path5.isAbsolute(relative)) return null;
   return resolvedTarget;
 }
 function verifyProfileDir(dir, allowedBaseDir) {
   if (!dir || typeof dir !== "string" || dir.includes("\0")) return null;
-  if (!path4.isAbsolute(dir)) return null;
+  if (!path5.isAbsolute(dir)) return null;
   if (isVaultPath(dir)) return null;
-  const resolved = path4.resolve(dir);
+  const resolved = path5.resolve(dir);
   try {
     const real = realpathSync(resolved);
     if (isVaultPath(real) || !statSync(real).isDirectory()) return null;
     if (allowedBaseDir) {
-      const relative = path4.relative(realpathSync(allowedBaseDir), real);
-      if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) return null;
+      const relative = path5.relative(realpathSync(allowedBaseDir), real);
+      if (!relative || relative.startsWith("..") || path5.isAbsolute(relative)) return null;
     }
     return real;
   } catch {
@@ -1985,12 +2488,12 @@ function resolveAccountProfileDir(provider, accountId, explicitProfileDir, dataR
   }
   if (!isSafeAccountId(accountId)) return null;
   if (provider === "codex") {
-    const base = path4.join(dataRoot, "codex-accounts");
+    const base = path5.join(dataRoot, "codex-accounts");
     const candidate = resolvePathInside(base, accountId, "home");
     return candidate ? verifyProfileDir(candidate, base) : null;
   }
   if (provider === "claude") {
-    const base = path4.join(dataRoot, "claude-accounts");
+    const base = path5.join(dataRoot, "claude-accounts");
     const homeCandidate = resolvePathInside(base, accountId, "home");
     if (homeCandidate) {
       const verifiedHome = verifyProfileDir(homeCandidate, base);
@@ -2155,8 +2658,50 @@ function sanitizeExtraArgs(extraArgs) {
   if (!extraArgs || extraArgs.length === 0) return [];
   return extraArgs.filter((arg) => typeof arg === "string" && !arg.includes("\0"));
 }
+function newResolutionCache(key) {
+  return {
+    key,
+    revision: 0,
+    executables: /* @__PURE__ */ new Map(),
+    invocations: /* @__PURE__ */ new Map()
+  };
+}
+var resolutionCache = newResolutionCache("");
+function getResolutionCache() {
+  const key = JSON.stringify([
+    process.env.PATH,
+    process.env.ORCA_CLI_COMMAND,
+    process.cwd(),
+    ...process.platform === "linux" ? [os2.homedir(), getOrcaDataRoot()] : []
+  ]);
+  if (resolutionCache.key !== key) resolutionCache = newResolutionCache(key);
+  return resolutionCache;
+}
+function invalidateCliInvocation(command) {
+  const { executables, invocations } = getResolutionCache();
+  const executable = invocations.get(command)?.executable ?? executables.get(command);
+  resolutionCache.revision++;
+  executables.delete(command);
+  invocations.delete(command);
+  if (!executable) return;
+  for (const [alias, resolved] of executables) {
+    if (resolved === executable) executables.delete(alias);
+  }
+  for (const [alias, invocation] of invocations) {
+    if (invocation.executable === executable) invocations.delete(alias);
+  }
+}
 async function resolveExecutable(command) {
-  if (command.includes(path4.sep) || command.includes("/")) {
+  const cache = getResolutionCache();
+  const cached = cache.executables.get(command);
+  if (cached) return cached;
+  const revision = cache.revision;
+  const executable = await findExecutable(command);
+  if (executable && cache.revision === revision) cache.executables.set(command, executable);
+  return executable;
+}
+async function findExecutable(command) {
+  if (command.includes(path5.sep) || command.includes("/")) {
     try {
       await access(command, constants.X_OK);
       return command;
@@ -2165,11 +2710,11 @@ async function resolveExecutable(command) {
     }
   }
   const pathEnv = process.env.PATH ?? "";
-  const dirs = pathEnv.split(path4.delimiter).filter(Boolean);
+  const dirs = pathEnv.split(path5.delimiter).filter(Boolean);
   const extensions = process.platform === "win32" && !/\.(exe|com)$/i.test(command) ? [".exe", ".com"] : [""];
   for (const dir of dirs) {
     for (const ext of extensions) {
-      const candidate = path4.join(dir, `${command}${ext}`);
+      const candidate = path5.join(dir, `${command}${ext}`);
       try {
         await access(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
         if (statSync(candidate).isFile()) return candidate;
@@ -2182,7 +2727,7 @@ async function resolveExecutable(command) {
 async function resolveOrcaExecutable() {
   const configured = process.env.ORCA_CLI_COMMAND;
   if (configured) {
-    const isLinuxShim = process.platform === "linux" && path4.basename(configured) === "orca" && path4.basename(path4.dirname(configured)) === "linux-orca-cli-shim";
+    const isLinuxShim = process.platform === "linux" && path5.basename(configured) === "orca" && path5.basename(path5.dirname(configured)) === "linux-orca-cli-shim";
     if (!isLinuxShim) {
       const executable = await resolveExecutable(configured);
       if (executable) return executable;
@@ -2190,9 +2735,9 @@ async function resolveOrcaExecutable() {
   }
   if (process.platform === "linux") {
     for (const candidate of [
-      path4.join(os2.homedir(), ".local", "bin", "orca-ide"),
+      path5.join(os2.homedir(), ".local", "bin", "orca-ide"),
       "orca-ide",
-      path4.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca")
+      path5.join(getOrcaDataRoot(), "linux-orca-cli-shim", "orca")
     ]) {
       const executable = await resolveExecutable(candidate);
       if (executable) return executable;
@@ -2202,6 +2747,20 @@ async function resolveOrcaExecutable() {
   return await resolveExecutable("orca-ide") ?? await resolveExecutable("orca");
 }
 async function resolveCliInvocation(command) {
+  const cache = getResolutionCache();
+  const cached = cache.invocations.get(command);
+  if (cached) return { executable: cached.executable, prefix: [...cached.prefix] };
+  const revision = cache.revision;
+  const invocation = await findCliInvocation(command);
+  if (invocation && cache.revision === revision) {
+    cache.invocations.set(command, {
+      executable: invocation.executable,
+      prefix: [...invocation.prefix]
+    });
+  }
+  return invocation;
+}
+async function findCliInvocation(command) {
   const executable = command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
   if (executable) return { executable, prefix: [] };
   if (process.platform !== "win32") return null;
@@ -2209,8 +2768,8 @@ async function resolveCliInvocation(command) {
   if (!packageEntry) return null;
   const node = await resolveExecutable("node");
   if (!node) return null;
-  for (const directory of (process.env.PATH ?? "").split(path4.delimiter).filter(Boolean)) {
-    const entry = path4.join(directory, "node_modules", ...packageEntry);
+  for (const directory of (process.env.PATH ?? "").split(path5.delimiter).filter(Boolean)) {
+    const entry = path5.join(directory, "node_modules", ...packageEntry);
     try {
       if (statSync(entry).isFile()) return { executable: node, prefix: [entry] };
     } catch {
@@ -2239,20 +2798,23 @@ async function runCli(command, args, options = {}) {
         maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf8"
       },
-      (error, stdout, stderr) => resolve(
-        error ? {
-          ok: false,
-          stdout: "",
-          error: error.killed ? `${command} timed out` : `${command} failed (${error.code ?? "unknown"})${stderr?.trim() ? `: ${stderr.trim().slice(0, 400)}` : ""}`
-        } : { ok: true, stdout }
-      )
+      (error, stdout, stderr) => {
+        if (error?.code === "ENOENT") invalidateCliInvocation(command);
+        resolve(
+          error ? {
+            ok: false,
+            stdout: "",
+            error: error.killed ? `${command} timed out` : `${command} failed (${error.code ?? "unknown"})${stderr?.trim() ? `: ${stderr.trim().slice(0, 400)}` : ""}`
+          } : { ok: true, stdout }
+        );
+      }
     );
     child.stdin?.on("error", () => void 0);
     child.stdin?.end();
   });
 }
 async function withTempCwd(fn) {
-  const dir = await mkdtemp(path4.join(os2.tmpdir(), "bloopie-"));
+  const dir = await mkdtemp(path5.join(os2.tmpdir(), "bloopie-"));
   try {
     return await fn(dir);
   } finally {
@@ -2261,17 +2823,17 @@ async function withTempCwd(fn) {
 }
 var cachedList = null;
 var inFlightList = null;
-function invalidateAccountListCache() {
+function invalidateAccountList() {
   cachedList = null;
   inFlightList = null;
 }
 async function fetchOrcaAccountList(options) {
   const now = Date.now();
-  if (!options?.forceRefresh && cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) {
-    return cachedList.result;
-  }
-  if (!options?.forceRefresh && inFlightList) {
-    return inFlightList;
+  if (!options?.forceRefresh && !options?.independent) {
+    if (cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) return cachedList.result;
+    if (inFlightList && now - inFlightList.at < DEFAULT_LIST_CACHE_TTL_MS) {
+      return inFlightList.request;
+    }
   }
   const request = (async () => {
     const list = () => runCli("orca", ["account", "list", "--json"], {
@@ -2289,15 +2851,16 @@ async function fetchOrcaAccountList(options) {
     if (!parsed) {
       return { data: null, error: "Invalid JSON from orca account list --json" };
     }
-    return { data: parsed };
+    return { data: parsed, rawJson: res.stdout };
   })();
-  inFlightList = request;
+  const flight = { at: now, request };
+  inFlightList = flight;
   try {
     const result = await request;
-    if (result.data && inFlightList === request) cachedList = { at: Date.now(), result };
+    if (result.data && inFlightList === flight) cachedList = { at: now, result };
     return result;
   } finally {
-    if (inFlightList === request) {
+    if (inFlightList === flight) {
       inFlightList = null;
     }
   }
@@ -2326,7 +2889,7 @@ async function selectOrcaAccount(agentId, accountId, timeoutMs = DEFAULT_CLI_TIM
     ["account", "select", "--agent", agentId, "--account", accountId],
     { timeoutMs }
   );
-  invalidateAccountListCache();
+  invalidateAccountList();
   if (!res.ok) {
     return { ok: false, error: res.error || "Failed to switch account in Orca" };
   }
@@ -2357,9 +2920,9 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
     switchAccount: (accountId) => selectOrcaAccount(id, accountId),
     async fetchAccounts(options) {
       const [list, readings, availableModels] = await Promise.all([
-        fetchOrcaAccountList(),
+        options?.accountList ?? fetchOrcaAccountList(),
         options?.readings ?? readUsageReadings(),
-        listAvailableModels()
+        options?.availableModels ?? listAvailableModels()
       ]);
       const listResult = list.data;
       if (!listResult) throw new Error(list.error ?? "Unable to list Orca accounts");
@@ -2431,7 +2994,7 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
           timeoutMs: options.timeoutMs
         })
       );
-      if (id === "antigravity") invalidateAccountListCache();
+      if (id === "antigravity") invalidateAccountList();
       return {
         ...base,
         status: result.ok ? "booped" : "failed",
@@ -2442,213 +3005,6 @@ function createAdapter(id, displayName, command, args, profileEnv, buildModelPoo
     }
   };
 }
-
-// src/core/quota-refresh.ts
-function quotaRefreshAt(account, attempt) {
-  const readAt = parseMs(account.weeklyReadAt);
-  const deadline = readAt === null ? 0 : Math.min(readAt + WEEKLY_READING_MAX_AGE_MS, parseMs(account.weeklyResetsAt) ?? Infinity);
-  return Math.max(deadline, attempt?.retryAt ?? 0);
-}
-function quotaAttemptAfter(now, foundWeekly, previous) {
-  if (foundWeekly) return { failures: 0, retryAt: now + 6e4 };
-  const failures = (previous?.failures ?? 0) + 1;
-  return { failures, retryAt: now + (failures === 1 ? 30 : 120) * 6e4 };
-}
-
-// src/core/scheduler.ts
-function shouldStaggerBoop(account, accounts, ledger, now, staggeredBoopMinutes) {
-  if (account.isShared || staggeredBoopMinutes <= 0) return false;
-  const cutoff = now - staggeredBoopMinutes * 6e4;
-  return accounts.some((other) => {
-    if (other.provider !== account.provider || other.isShared || other.accountId === account.accountId)
-      return false;
-    const record = ledger[accountKey(other)];
-    return !!record && record.lastBoopAt > cutoff;
-  });
-}
-var MAX_TIMEOUT_MS = 2147483647;
-function computeNextTargets(accounts, settings, now) {
-  const bufferMs = settings.postResetBufferMinutes * 6e4;
-  const targets = [];
-  for (const account of accounts) {
-    if (account.excludedFromAutoBoop || account.readError) continue;
-    const candidates = [];
-    const fiveMs = parseMs(account.fiveHourResetsAt);
-    if (fiveMs !== null && fiveMs > now && fiveMs - now < IDLE_RESET_THRESHOLD_MS && account.fiveHourResetsAt) {
-      candidates.push({ iso: account.fiveHourResetsAt, fireAt: fiveMs + bufferMs });
-    }
-    const weeklyMs = parseMs(account.weeklyResetsAt);
-    if (weeklyMs !== null && weeklyMs > now && account.weeklyResetsAt && account.weeklyRemainingPercent !== null && account.weeklyRemainingPercent <= settings.autoBoopMinWeeklyPercent) {
-      candidates.push({ iso: account.weeklyResetsAt, fireAt: weeklyMs + bufferMs });
-    }
-    if (candidates.length === 0) continue;
-    candidates.sort((a, b) => a.fireAt - b.fireAt);
-    const earliest = candidates[0];
-    targets.push({ key: accountKey(account), targetIso: earliest.iso, fireAt: earliest.fireAt });
-  }
-  return targets.sort((a, b) => a.fireAt - b.fireAt);
-}
-var DynamicScheduler = class {
-  now;
-  setTimeoutFn;
-  clearTimeoutFn;
-  setIntervalFn;
-  clearIntervalFn;
-  onDue;
-  onPoll;
-  settings;
-  accounts = [];
-  timers = /* @__PURE__ */ new Map();
-  pending = /* @__PURE__ */ new Map();
-  pollHandle = null;
-  retries = /* @__PURE__ */ new Map();
-  armedSignature = "";
-  lastCheckAt;
-  stopped = false;
-  constructor(settings, deps, initialLastCheckAt) {
-    this.settings = settings;
-    this.now = deps.now ?? (() => Date.now());
-    this.setTimeoutFn = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
-    this.clearTimeoutFn = deps.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
-    this.setIntervalFn = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
-    this.clearIntervalFn = deps.clearIntervalFn ?? ((handle) => clearInterval(handle));
-    this.onDue = deps.onDue;
-    this.onPoll = deps.onPoll;
-    this.lastCheckAt = initialLastCheckAt ?? this.now();
-  }
-  update(settings, accounts) {
-    const changePoll = this.pollHandle === null || settings.pollIntervalMinutes !== this.settings.pollIntervalMinutes;
-    this.settings = settings;
-    this.accounts = accounts;
-    if (this.stopped) return;
-    if (changePoll) this.armPoll();
-    this.armTargets();
-  }
-  awaitingVerification(key) {
-    const target = this.pending.get(key);
-    const now = this.now();
-    return this.retries.has(key) || !!target && target.fireAt > now && Date.parse(target.targetIso) <= now;
-  }
-  markChecked(at = this.now()) {
-    this.lastCheckAt = at;
-  }
-  async onWakeEvent() {
-    if (this.stopped) return false;
-    const now = this.now();
-    const pollMs = this.settings.pollIntervalMinutes * 6e4;
-    if (now - this.lastCheckAt < pollMs) return false;
-    this.lastCheckAt = now;
-    await this.onPoll({
-      reason: "wake",
-      inActiveHours: isWithinActiveHours(
-        now,
-        this.settings.activeHoursStart,
-        this.settings.activeHoursEnd
-      )
-    });
-    return true;
-  }
-  stop() {
-    this.stopped = true;
-    this.clearTargets();
-    if (this.pollHandle !== null) {
-      this.clearIntervalFn(this.pollHandle);
-      this.pollHandle = null;
-    }
-  }
-  armPoll() {
-    if (this.pollHandle !== null) {
-      this.clearIntervalFn(this.pollHandle);
-      this.pollHandle = null;
-    }
-    const pollMs = this.settings.pollIntervalMinutes * 6e4;
-    this.pollHandle = this.setIntervalFn(() => {
-      if (this.stopped) return;
-      const now = this.now();
-      this.lastCheckAt = now;
-      void this.onPoll({
-        reason: "poll",
-        inActiveHours: isWithinActiveHours(
-          now,
-          this.settings.activeHoursStart,
-          this.settings.activeHoursEnd
-        )
-      });
-    }, pollMs);
-  }
-  clearTargets() {
-    for (const handle of this.timers.values()) {
-      this.clearTimeoutFn(handle);
-    }
-    this.timers.clear();
-    this.armedSignature = "";
-  }
-  armTargets() {
-    if (!this.settings.autoBoopEnabled) {
-      this.clearTargets();
-      this.retries.clear();
-      this.pending.clear();
-      return;
-    }
-    const targets = computeNextTargets(this.accounts, this.settings, this.now());
-    const now = this.now();
-    for (const [key, target] of this.pending) {
-      if (Date.parse(target.targetIso) > now || target.fireAt <= now) this.pending.delete(key);
-    }
-    for (const target of targets)
-      if (!this.pending.has(target.key)) this.pending.set(target.key, target);
-    const signature = [...this.pending.values(), ...this.retries.values()].sort((a, b) => a.key.localeCompare(b.key)).map((target) => `${target.key}|${target.targetIso}|${target.fireAt}`).join(";");
-    const nowForVerification = this.now();
-    const needsVerificationRearm = [...this.pending.values()].some(
-      (target) => Date.parse(target.targetIso) <= nowForVerification && target.fireAt > nowForVerification
-    );
-    if (!needsVerificationRearm && signature === this.armedSignature && this.timers.size === this.pending.size + this.retries.size)
-      return;
-    this.clearTargets();
-    this.armedSignature = signature;
-    for (const target of this.pending.values())
-      if (!this.retries.has(target.key)) this.scheduleTarget(target, false);
-    for (const retry of this.retries.values()) this.scheduleTarget(retry, true);
-  }
-  scheduleTarget(target, isRetry) {
-    const existing = this.timers.get(target.key);
-    if (existing !== void 0) this.clearTimeoutFn(existing);
-    const delay2 = Math.max(0, target.fireAt - this.now());
-    if (delay2 > MAX_TIMEOUT_MS) {
-      const handle2 = this.setTimeoutFn(() => {
-        if (!this.stopped) this.scheduleTarget(target, isRetry);
-      }, MAX_TIMEOUT_MS);
-      this.timers.set(target.key, handle2);
-      return;
-    }
-    const handle = this.setTimeoutFn(() => {
-      this.timers.delete(target.key);
-      this.pending.delete(target.key);
-      if (this.stopped) return;
-      void this.fireTarget(target, isRetry);
-    }, delay2);
-    this.timers.set(target.key, handle);
-  }
-  async fireTarget(target, isRetry) {
-    const now = this.now();
-    this.lastCheckAt = now;
-    const inActiveHours = isWithinActiveHours(
-      now,
-      this.settings.activeHoursStart,
-      this.settings.activeHoursEnd
-    );
-    if (isRetry) this.retries.delete(target.key);
-    const outcome = await this.onDue(target, { isRetry, inActiveHours });
-    if (this.stopped) return;
-    if (outcome === "retry" && !isRetry) {
-      const retryDelayMs = 2 * 6e4;
-      const retry = { ...target, fireAt: this.now() + retryDelayMs };
-      this.retries.set(target.key, retry);
-      this.scheduleTarget(retry, true);
-      return;
-    }
-  }
-};
 
 // src/core/switcher.ts
 function usedPercent(used, remaining) {
@@ -2756,8 +3112,8 @@ function applyMetaAndLedger(snapshots, state, now, settings, reconcile = true) {
     const key = accountKey(snap);
     const meta = state.meta[key] ?? { isShared: false, excludedFromAutoBoop: false };
     const temp = { ...snap, ...meta };
-    const record = state.ledger[key];
-    const reconciled = reconcileNeedsCheck(boopQuota(temp, settings), record, now, cooldownMinutes);
+    const record2 = state.ledger[key];
+    const reconciled = reconcileNeedsCheck(boopQuota(temp, settings), record2, now, cooldownMinutes);
     if (reconcile && reconciled) state.ledger[key] = reconciled;
     const cooldownUntil = reconciled && now - reconciled.lastBoopAt < cooldownMinutes * 6e4 ? reconciled.lastBoopAt + cooldownMinutes * 6e4 : void 0;
     return {
@@ -2980,27 +3336,32 @@ function parseAntigravityUsageJson(rawJson, nowMs = Date.now()) {
   }
   return Object.keys(result).length > 0 ? result : null;
 }
-async function readAntigravityQuota(account) {
+async function readAntigravityQuota(account, {
+  fetchAccountList = fetchOrcaAccountList,
+  readUsage = () => withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd }))
+} = {}) {
   if (!account.isActiveInOrca || !isSafeAccountId(account.accountId)) return null;
-  const beforeList = await runCli("orca", ["account", "list", "--json"]);
-  if (!beforeList.ok || !verifyActiveAntigravityIdentity(beforeList.stdout, account)) {
+  const beforeList = await fetchAccountList();
+  if (!beforeList.rawJson || !verifyActiveAntigravityIdentity(beforeList.rawJson, account)) {
     return null;
   }
   const parsed = {};
   for (let attempt = 0; attempt < 2; attempt++) {
-    const usageResult = await withTempCwd((cwd) => runCli("agy", ["usage", "--json"], { cwd }));
-    if (usageResult.ok) Object.assign(parsed, parseAntigravityUsageJson(usageResult.stdout) ?? {});
-    const hasFiveHour = Object.keys(parsed).some((key) => key.endsWith("-5h"));
-    const hasWeekly = Object.keys(parsed).some((key) => key.endsWith("-weekly"));
-    if (hasFiveHour && hasWeekly || attempt === 1) break;
+    const usageResult = await readUsage();
+    const reading = usageResult.ok ? parseAntigravityUsageJson(usageResult.stdout) : null;
+    const afterList = await fetchAccountList({ forceRefresh: true, independent: true });
+    if (!afterList.rawJson || !verifyActiveAntigravityIdentity(afterList.rawJson, account)) {
+      return null;
+    }
+    if (!reading) break;
+    Object.assign(parsed, reading);
+    const keys = Object.keys(parsed);
+    const hasFiveHour = keys.some((key) => key.endsWith("-5h"));
+    const hasWeekly = keys.some((key) => key.endsWith("-weekly"));
+    if (attempt === 1 || hasFiveHour && hasWeekly) break;
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
-  if (Object.keys(parsed).length === 0) return null;
-  const afterList = await runCli("orca", ["account", "list", "--json"]);
-  if (!afterList.ok || !verifyActiveAntigravityIdentity(afterList.stdout, account)) {
-    return null;
-  }
-  return parsed;
+  return Object.keys(parsed).length > 0 ? parsed : null;
 }
 function isThirdPartyModel(modelId) {
   const lower = modelId.toLowerCase();
@@ -3101,7 +3462,7 @@ var claude = createAdapter(
 import { spawn } from "node:child_process";
 import { realpathSync as realpathSync2 } from "node:fs";
 import os3 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 var DEFAULT_CODEX_QUOTA_TIMEOUT_MS = 1e4;
 var MAX_STDOUT_BYTES = 1024 * 1024;
 var SESSION_WINDOW_MINUTES = 300;
@@ -3133,8 +3494,8 @@ function normalizeEmail2(value) {
   return str ? str.toLowerCase() : null;
 }
 function isSamePath(a, b, platform = process.platform) {
-  const resolvedA = path5.resolve(a);
-  const resolvedB = path5.resolve(b);
+  const resolvedA = path6.resolve(a);
+  const resolvedB = path6.resolve(b);
   return platform === "win32" ? resolvedA.toLowerCase() === resolvedB.toLowerCase() : resolvedA === resolvedB;
 }
 function tryRealpath(targetPath) {
@@ -3146,7 +3507,7 @@ function tryRealpath(targetPath) {
 }
 function resolveIsolatedCodexHome(account, options = {}) {
   const homeDir = options.homeDir ?? os3.homedir();
-  const defaultCodexHome = path5.resolve(homeDir, ".codex");
+  const defaultCodexHome = path6.resolve(homeDir, ".codex");
   const verified = account.profileDir !== void 0 ? verifyProfileDir(account.profileDir) : resolveAccountProfileDir("codex", account.accountId, void 0, options.dataRoot);
   if (!verified) return null;
   const realProfile = tryRealpath(verified);
@@ -3321,6 +3682,12 @@ async function readCodexQuota(account, options = {}) {
           }
         };
         const timer = setTimeout(() => finish(null), timeoutMs);
+        const onSpawnError = (error) => {
+          if (!options.spawnProcess && isRecord3(error) && error.code === "ENOENT") {
+            invalidateCliInvocation(command);
+          }
+          finish(null);
+        };
         try {
           child = spawnFn(
             invocation.executable,
@@ -3332,11 +3699,11 @@ async function readCodexQuota(account, options = {}) {
               windowsHide: true
             }
           );
-        } catch {
-          finish(null);
+        } catch (error) {
+          onSpawnError(error);
           return;
         }
-        child.on("error", () => finish(null));
+        child.on("error", onSpawnError);
         child.on("exit", () => finish(null));
         child.stdin?.on("error", () => finish(null));
         child.stdout?.on("error", () => finish(null));
@@ -3344,13 +3711,13 @@ async function readCodexQuota(account, options = {}) {
         child.stderr?.on("data", () => void 0);
         child.stdout?.on("data", (chunk) => {
           if (settled) return;
-          const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-          totalBytes += Buffer.byteLength(text, "utf8");
+          const text2 = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          totalBytes += Buffer.byteLength(text2, "utf8");
           if (totalBytes > MAX_STDOUT_BYTES) {
             finish(null);
             return;
           }
-          buffer += text;
+          buffer += text2;
           let newlineIndex = buffer.indexOf("\n");
           while (newlineIndex !== -1 && !settled) {
             const line = buffer.slice(0, newlineIndex).trim();
@@ -3453,13 +3820,43 @@ var codex = createAdapter(
   "CODEX_HOME"
 );
 
+// src/shared/perf.ts
+var metrics = [
+  "cli.resolveInvocation",
+  "cli.fetchAccountList",
+  "cli.models.codex",
+  "cli.models.claude",
+  "cli.models.antigravity",
+  "worker.readAccounts",
+  "worker.refreshPanel",
+  "worker.state",
+  "quota.codex",
+  "quota.antigravity",
+  "quota.activeVisible",
+  "quota.batch",
+  "panel.firstRender"
+];
+function perfEnabled() {
+  return typeof process !== "undefined" && process.env?.BLOOPIE_PERF_LOG === "1";
+}
+function perfStart() {
+  return perfEnabled() ? performance.now() : void 0;
+}
+function perfEnd(metric, startedAt, outcome = "ok") {
+  if (startedAt === void 0 || !perfEnabled() || !Number.isFinite(startedAt) || !metrics.includes(metric) || outcome !== "ok" && outcome !== "miss" && outcome !== "error") {
+    return;
+  }
+  const durationMs = Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100);
+  console.log("BLOOPIE_PERF", JSON.stringify({ metric, durationMs, outcome }));
+}
+
 // src/main.ts
 var ADAPTERS = [antigravity, claude, codex];
 var adapterMap = new Map(ADAPTERS.map((a) => [a.id, a]));
 var activeCleanup = null;
 function resolveCliBoopPath() {
-  const here = path6.dirname(fileURLToPath(import.meta.url));
-  return path6.join(here, "cli-boop.mjs");
+  const here = path7.dirname(fileURLToPath(import.meta.url));
+  return path7.join(here, "cli-boop.mjs");
 }
 function toHostSettingValue(key, value) {
   if (key === "providerModels" || key === "providerCustomArgs") {
@@ -3522,20 +3919,40 @@ function formatStatusBar(accounts, settings, now) {
 async function activate(orca, detectActive = detectProviderActive) {
   const stateDir = getStateDir();
   const orcaDataPath = process.env.ORCA_USER_DATA_PATH;
-  if ((process.platform === "win32" || process.platform === "linux") && orcaDataPath && !path6.isAbsolute(orcaDataPath)) {
-    process.env.ORCA_USER_DATA_PATH = path6.resolve(orcaDataPath);
+  if ((process.platform === "win32" || process.platform === "linux") && orcaDataPath && !path7.isAbsolute(orcaDataPath)) {
+    process.env.ORCA_USER_DATA_PATH = path7.resolve(orcaDataPath);
   }
   const serialize = createSerializer();
+  const serializeCache = createSerializer();
+  const serializePublish = createSerializer();
   const disposables = [];
   const scheduleEnabled = isOsScheduleEnabled();
   const hostSettings = readHostSettings();
   let settings = { ...defaults };
-  let persisted = await loadDiskState(stateDir);
+  const [diskState, cachedPanel] = await Promise.all([
+    loadDiskState(stateDir),
+    loadPanelCache(stateDir)
+  ]);
+  let persisted = diskState;
   let accounts = [];
-  const models = Object.fromEntries(ADAPTERS.map((a) => [a.id, []]));
+  let displayAccounts = cachedPanel?.accounts ?? [];
+  const models = Object.fromEntries(
+    ADAPTERS.map(({ id }) => [id, cachedPanel?.models[id] ?? []])
+  );
+  const modelFetchedAt = cachedPanel?.modelFetchedAt ?? {};
+  const liveModels = /* @__PURE__ */ new Map();
+  const modelRequests = /* @__PURE__ */ new Map();
   let accountLoadError;
+  let refreshError;
   let accountLoadAttempted = false;
+  let cacheWrite;
+  let backgroundRefresh;
+  let queuedForce;
   let quotaBatch;
+  let quotaEmitTimer;
+  let transactions = 0;
+  let mutationGeneration = 0;
+  let mutating = false;
   let disposed = false;
   const quotaAttempts = /* @__PURE__ */ new Map();
   try {
@@ -3619,12 +4036,16 @@ async function activate(orca, detectActive = detectProviderActive) {
   function panelState() {
     const quotaDeadline = quotaBatch ? void 0 : dueQuotaAccounts()[0]?.at;
     const state = {
-      accounts: accounts.map(
-        ({ profileDir: _profileDir, workspaceAccountId: _workspaceAccountId, ...a }) => a
+      accounts: displayAccounts.map(
+        ({ profileDir: _profileDir, workspaceAccountId: _workspaceAccountId, ...a }) => ({
+          ...a,
+          availableModels: models[a.provider]?.length ? models[a.provider] : a.availableModels
+        })
       ),
       accountLoadError,
+      refreshError,
       ...quotaDeadline === void 0 ? {} : { nextQuotaRefreshAt: quotaDeadline },
-      ...quotaBatch ? { quotaRefreshing: true } : {},
+      ...quotaBatch || backgroundRefresh || queuedForce ? { quotaRefreshing: true } : {},
       ...pendingActions.size ? { pendingAction: pendingActions.values().next().value } : {},
       settings,
       uiViewState: persisted.uiViewState,
@@ -3636,6 +4057,7 @@ async function activate(orca, detectActive = detectProviderActive) {
   }
   function emit() {
     const state = panelState();
+    if (disposed) return state;
     orca.panels.post("boop.changed", state);
     const bar = formatStatusBar(accounts, settings, Date.now());
     void orca.host.call("statusBar.update", {
@@ -3646,63 +4068,165 @@ async function activate(orca, detectActive = detectProviderActive) {
     }).catch(() => void 0);
     return state;
   }
-  function readAccounts() {
+  let accountRead;
+  let appliedRead;
+  let readSequence = 0;
+  function getAccountRead(force = false) {
+    if (accountRead?.generation === mutationGeneration && (!force || accountRead.force)) {
+      return accountRead;
+    }
+    const timing = perfStart();
+    const startedAt = Date.now();
+    const list = fetchOrcaAccountList({ forceRefresh: force });
     const readings = readUsageReadings();
+    const results = readAccounts2(list, readings).finally(() => {
+      perfEnd("worker.readAccounts", timing);
+      if (accountRead === read) accountRead = void 0;
+    });
+    const read = {
+      id: ++readSequence,
+      startedAt,
+      generation: mutationGeneration,
+      force,
+      list,
+      readings,
+      results
+    };
+    accountRead = read;
+    return read;
+  }
+  function readAccounts2(list, readings) {
     return Promise.all(
       ADAPTERS.map(async (adapter) => {
         try {
-          const [snaps, available] = await Promise.all([
-            adapter.fetchAccounts({ readings }),
-            adapter.listAvailableModels().catch(() => [])
-          ]);
-          return { id: adapter.id, snaps, available };
-        } catch (err) {
-          return {
-            id: adapter.id,
-            error: `Failed to fetch ${adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`
-          };
+          const snaps = await adapter.fetchAccounts({
+            accountList: list,
+            readings,
+            availableModels: liveModels.get(adapter.id)?.models ?? []
+          });
+          return { id: adapter.id, snaps };
+        } catch {
+          return { id: adapter.id, error: `Orca accounts unavailable for ${adapter.displayName}` };
         }
       })
     );
   }
-  let panelRefresh;
-  let accountReadId = 0;
-  let appliedAccountReadId = 0;
-  async function updateAccounts(reconcile) {
-    const readId = ++accountReadId;
-    const results = await readAccounts();
-    if (!reconcile && readId < appliedAccountReadId) return;
-    appliedAccountReadId = Math.max(appliedAccountReadId, readId);
+  function queueCacheWrite(confirmedRemoval = false) {
+    if (disposed || !accounts.length && !confirmedRemoval) return;
+    cacheWrite = serializeCache(async () => {
+      await savePanelCache(stateDir, createPanelSnapshot(panelState()), modelFetchedAt);
+    }).catch(() => orca.log("Could not save the Bloopie panel cache"));
+  }
+  function replaceDisplayProvider(provider, live, unavailable) {
+    const previous = displayAccounts.filter((a) => a.provider === provider);
+    const display = (live.length ? live : previous).map((a) => {
+      const last = previous.find((old) => old.accountId === a.accountId);
+      if (!last || !unavailable && !a.readError && a.fiveHourRemainingPercent !== null && a.weeklyRemainingPercent !== null)
+        return a;
+      const oldFiveHour = last.lastKnownQuota?.fiveHour ?? (last.fiveHourRemainingPercent === null ? void 0 : {
+        remainingPercent: last.fiveHourRemainingPercent,
+        updatedAt: last.fetchedAt,
+        resetsAt: last.fiveHourResetsAt ?? void 0
+      });
+      const oldWeekly = last.lastKnownQuota?.weekly ?? (last.weeklyRemainingPercent === null ? void 0 : {
+        remainingPercent: last.weeklyRemainingPercent,
+        updatedAt: last.weeklyReadAt ?? last.fetchedAt,
+        resetsAt: last.weeklyResetsAt ?? void 0
+      });
+      const fiveHour = a.lastKnownQuota?.fiveHour ?? oldFiveHour;
+      const weekly = a.lastKnownQuota?.weekly ?? oldWeekly;
+      return {
+        ...a,
+        ...unavailable ? { readError: "Quota refresh failed" } : {},
+        ...fiveHour || weekly ? {
+          lastKnownQuota: {
+            poolLabel: a.lastKnownQuota?.poolLabel ?? last.lastKnownQuota?.poolLabel,
+            fiveHour,
+            weekly
+          }
+        } : {}
+      };
+    });
+    displayAccounts = [...displayAccounts.filter((a) => a.provider !== provider), ...display];
+  }
+  async function updateAccounts(read, reconcile) {
+    const [results, { data }] = await Promise.all([read.results, read.list]);
+    if (disposed) return;
+    if (read.generation !== mutationGeneration || read.id < (appliedRead?.id ?? 0)) {
+      if (reconcile) await updateAccounts(getAccountRead(true), true);
+      return;
+    }
     const now = Date.now();
-    const collected = [];
+    const firstApply = appliedRead !== read;
+    const collected = firstApply ? results.flatMap(({ snaps }) => snaps ?? []) : accounts;
+    appliedRead = read;
+    accounts = applyMetaAndLedger(collected, persisted, now, settings, reconcile);
+    accountLoadAttempted = true;
     let failed = false;
-    for (const result of results) {
-      if (result.snaps) {
-        collected.push(...result.snaps);
-        models[result.id] = result.available;
-      } else {
-        failed = true;
-        collected.push(
-          ...accounts.filter((a) => a.provider === result.id).map((a) => ({ ...a, readError: "Quota refresh failed" }))
-        );
-        if (reconcile) logEvent(result.error, "error");
-        else orca.log(result.error);
+    let removed = false;
+    for (const { id, snaps, error } of results) {
+      const live = accounts.filter((a) => a.provider === id);
+      const entry = data?.providers[id];
+      if (snaps && !snaps.length && entry && !entry.accounts.length && !entry.activeAccountId && !entry.selectedAccountId) {
+        const retained = displayAccounts.filter((account) => account.provider !== id);
+        removed ||= retained.length !== displayAccounts.length;
+        displayAccounts = retained;
+        continue;
+      }
+      const unavailable = !!error || !snaps?.length && displayAccounts.some((a) => a.provider === id);
+      failed ||= unavailable;
+      replaceDisplayProvider(id, live, unavailable);
+      if (error) {
+        if (reconcile) logEvent(error, "error");
+        else orca.log(error);
       }
     }
-    accountLoadAttempted = true;
     accountLoadError = failed ? "Some Orca accounts could not be loaded. Try Refresh Quotas again." : void 0;
-    accounts = applyMetaAndLedger(collected, persisted, now, settings, reconcile);
+    if (firstApply || removed) queueCacheWrite(removed);
     if (!reconcile) return;
-    persisted.isolatedAccounts = collected.filter((a) => a.profileDir && !a.readError).map(accountKey);
+    persisted.isolatedAccounts = accounts.filter((a) => a.profileDir && !a.readError).map(accountKey);
     persisted.lastCheckAt = now;
     scheduler.markChecked(now);
     updateSchedule();
   }
-  function refreshPanel() {
-    panelRefresh ??= updateAccounts(false).then(emit).finally(() => {
-      panelRefresh = void 0;
+  let panelRefresh;
+  let panelRead;
+  function refreshPanel(read = getAccountRead()) {
+    if (panelRefresh && panelRead === read) return panelRefresh;
+    const timing = perfStart();
+    const request = updateAccounts(read, false).then(() => disposed ? panelState() : emit()).finally(() => {
+      perfEnd("worker.refreshPanel", timing);
+      if (panelRefresh === request) panelRefresh = void 0;
     });
-    return panelRefresh;
+    panelRefresh = request;
+    panelRead = read;
+    return request;
+  }
+  function refreshModels(adapter, operational = false) {
+    const id = adapter.id;
+    const prior = operational ? liveModels.get(id)?.at : modelFetchedAt[id];
+    if (prior !== void 0 && Date.now() - prior < MODEL_CATALOG_TTL_MS) return Promise.resolve();
+    const existing = modelRequests.get(id);
+    if (existing) return existing;
+    const timing = perfStart();
+    const metric = `cli.models.${id}`;
+    const request = adapter.listAvailableModels().then(async (available) => {
+      perfEnd(metric, timing, available.length ? "ok" : "miss");
+      if (disposed || !available.length) return;
+      const now = Date.now();
+      liveModels.set(id, { models: available, at: now });
+      models[id] = available;
+      modelFetchedAt[id] = now;
+      if (!appliedRead) await panelRefresh;
+      await publishProviders([id]);
+    }).catch(() => {
+      perfEnd(metric, timing, "error");
+    }).finally(() => modelRequests.delete(id));
+    modelRequests.set(id, request);
+    return request;
+  }
+  function loadModels() {
+    for (const adapter of ADAPTERS) void refreshModels(adapter);
   }
   function dueQuotaAccounts() {
     const codexEmailCounts = /* @__PURE__ */ new Map();
@@ -3716,68 +4240,263 @@ async function activate(orca, detectActive = detectProviderActive) {
       const probe = account.provider === "codex" && account.profileDir && account.email ? () => readCodexQuota({ ...account, requireWorkspaceMatch: codexEmailCount > 1 }) : account.provider === "antigravity" && account.isActiveInOrca && account.email ? () => readAntigravityQuota(account) : null;
       if (!probe) return [];
       const key = accountKey(account);
-      return [{ account, key, probe, at: quotaRefreshAt(account, quotaAttempts.get(key)) }];
+      const attempt = quotaAttempts.get(key);
+      return [{ account, key, probe, attempt, at: quotaRefreshAt(account, attempt) }];
     }).sort((a, b) => a.at - b.at);
   }
-  function startQuotaRefresh(switchedKey, staleKeys = []) {
+  function publishProviders(providers, refreshedKeys) {
+    return serializePublish(async () => {
+      const read = appliedRead;
+      if (disposed || mutating || !read || read.generation !== mutationGeneration) return;
+      const targets = new Set(providers);
+      const updates = await Promise.all(
+        ADAPTERS.filter(({ id }) => targets.has(id) && accounts.some((a) => a.provider === id)).map(
+          async (adapter) => {
+            const snaps = await adapter.fetchAccounts({
+              accountList: read.list,
+              readings: read.readings,
+              availableModels: liveModels.get(adapter.id)?.models ?? [],
+              persistQuota: false
+            }).catch(() => []);
+            return { id: adapter.id, snaps };
+          }
+        )
+      );
+      if (disposed || appliedRead !== read || read.generation !== mutationGeneration) return;
+      for (const { id, snaps } of updates) {
+        if (!snaps.length) continue;
+        const previous = new Map(
+          accounts.filter((a) => a.provider === id).map((a) => [accountKey(a), a])
+        );
+        const live = applyMetaAndLedger(snaps, persisted, Date.now(), settings, false).map(
+          (account) => {
+            const key = accountKey(account);
+            return refreshedKeys?.has(key) ? account : {
+              ...account,
+              fetchedAt: previous.get(key)?.fetchedAt ?? account.fetchedAt
+            };
+          }
+        );
+        accounts = [...accounts.filter((a) => a.provider !== id), ...live];
+        replaceDisplayProvider(id, live, false);
+      }
+      queueCacheWrite();
+      emit();
+    });
+  }
+  const queuedQuotaKeys = /* @__PURE__ */ new Set();
+  let queuedSwitchKey;
+  function drainQuotaKeys() {
+    if (disposed || quotaBatch || backgroundRefresh) return;
+    const pending = [...queuedQuotaKeys];
+    const switched = queuedSwitchKey;
+    queuedQuotaKeys.clear();
+    queuedSwitchKey = void 0;
+    if (pending.length) void startQuotaRefresh("passive", pending, switched);
+  }
+  async function startQuotaRefresh(mode, keys = [], switchedKey, activeRead) {
     if (disposed) return;
-    if (quotaBatch) {
-      if (switchedKey || staleKeys.length)
-        void quotaBatch.then(() => startQuotaRefresh(switchedKey, staleKeys));
-      return;
+    if (quotaBatch || keys.length && backgroundRefresh) {
+      for (const key of keys) queuedQuotaKeys.add(key);
+      if (switchedKey) queuedSwitchKey = switchedKey;
+      return quotaBatch;
     }
-    const due = dueQuotaAccounts().filter(
-      ({ key, at }) => switchedKey ? key === switchedKey : staleKeys.length ? staleKeys.includes(key) : at <= Date.now()
-    );
+    const candidates = dueQuotaAccounts();
+    const due = keys.length ? candidates.filter(({ key }) => keys.includes(key)) : selectQuotaProbeCandidates(candidates, mode);
+    if (activeRead && (activeRead.generation !== mutationGeneration || !due.some(
+      ({ account }) => accountKey(account) === accountKey(activeRead.account) && account.email === activeRead.account.email && account.isActiveInOrca
+    ))) {
+      await activeRead.result;
+      if (disposed || mutating) return;
+      return startQuotaRefresh(mode, keys, switchedKey);
+    }
     if (!due.length) return;
-    quotaBatch = Promise.resolve().then(async () => {
-      let changed = false;
-      for (const { account, key, probe } of due) {
-        if (disposed) return;
-        let foundWeekly = false;
-        try {
-          const windows = await probe();
-          if (disposed) return;
-          if (windows && Object.keys(windows).length) {
-            await saveQuotaProbe(account, windows, stateDir);
-            changed = true;
+    const batchStart = perfStart();
+    const generation = mutationGeneration;
+    const valid = () => !disposed && !mutating && generation === mutationGeneration && (mode !== "keep-warm" || isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd));
+    const dirty = /* @__PURE__ */ new Set();
+    const refreshed = /* @__PURE__ */ new Set();
+    const saveProbe = createSerializer();
+    let incomplete = false;
+    refreshError = void 0;
+    let foundSwitchedWeekly = false;
+    const flush = async () => {
+      clearTimeout(quotaEmitTimer);
+      quotaEmitTimer = void 0;
+      if (!dirty.size || !valid()) return;
+      const providers = [...dirty];
+      dirty.clear();
+      await publishProviders(providers, refreshed);
+    };
+    quotaBatch = Promise.resolve().then(
+      () => runQuotaProbePool(due, {
+        concurrency: 4,
+        isStopped: () => !valid(),
+        async run({ account, key, probe }) {
+          const matched = activeRead && key === accountKey(activeRead.account) ? activeRead : void 0;
+          const timing = matched ? matched.timing : perfStart();
+          let foundWeekly = false;
+          try {
+            const windows = await (matched?.result ?? probe());
+            if (!valid() || !windows || !Object.keys(windows).length) {
+              incomplete = true;
+              perfEnd(
+                account.provider === "codex" ? "quota.codex" : "quota.antigravity",
+                timing,
+                "miss"
+              );
+              return false;
+            }
+            const saved = await saveProbe(async () => {
+              if (!valid()) return false;
+              await saveQuotaProbe(account, windows, stateDir);
+              return true;
+            });
+            if (!saved) return false;
             foundWeekly = Object.entries(windows).some(
               ([name, [, , reset]]) => name.endsWith("weekly") && (reset === null || reset * 1e3 > Date.now())
             );
+            if (key === switchedKey) foundSwitchedWeekly = foundWeekly;
+            incomplete ||= !foundWeekly || !Object.keys(windows).some((name) => name === "session" || name.endsWith("-5h"));
+            perfEnd(account.provider === "codex" ? "quota.codex" : "quota.antigravity", timing);
+            return true;
+          } catch (err) {
+            perfEnd(
+              account.provider === "codex" ? "quota.codex" : "quota.antigravity",
+              timing,
+              "error"
+            );
+            throw err;
+          } finally {
+            if (valid())
+              quotaAttempts.set(
+                key,
+                quotaAttemptAfter(Date.now(), foundWeekly, quotaAttempts.get(key))
+              );
           }
-        } catch {
+        },
+        async onSuccess({ account, key }) {
+          refreshed.add(key);
+          dirty.add(account.provider);
+          if (account.isActiveInOrca) {
+            dirty.delete(account.provider);
+            await publishProviders([account.provider], refreshed);
+            perfEnd("quota.activeVisible", batchStart);
+          } else {
+            quotaEmitTimer ??= setTimeout(() => {
+              void flush().catch(() => orca.log("Could not update the quota panel"));
+            }, 200);
+          }
+        },
+        onError({ account }) {
+          incomplete = true;
           orca.log(`Could not refresh ${account.provider} quota; keeping the last reading`);
         }
-        quotaAttempts.set(
-          key,
-          quotaAttemptAfter(Date.now(), foundWeekly, quotaAttempts.get(key))
-        );
-        if (switchedKey && !foundWeekly) {
-          await notify(
-            "Bloopie",
-            "Switched accounts, but weekly quota could not be verified.",
-            "warning"
-          );
-        }
+      })
+    ).then(async () => {
+      await flush();
+      if (incomplete && valid()) {
+        refreshError = "Some quota readings could not be refreshed. Showing the last available readings.";
       }
-      if (changed && !disposed) {
-        await panelRefresh;
-        await refreshPanel();
+      if (switchedKey && valid() && !foundSwitchedWeekly) {
+        await notify(
+          "Bloopie",
+          "Switched accounts, but weekly quota could not be verified.",
+          "warning"
+        );
       }
     }).catch(() => {
+      if (valid()) refreshError = "Could not update quotas. Showing the last available readings.";
       orca.log("Could not update the quota panel after reading provider quotas");
     }).finally(() => {
+      perfEnd("quota.batch", batchStart);
       quotaBatch = void 0;
-      if (!disposed) emit();
+      if (disposed) return;
+      drainQuotaKeys();
+      emit();
     });
+    return quotaBatch;
   }
-  async function refreshFromPanel() {
-    await refreshPanel();
-    startQuotaRefresh();
-    return panelState();
+  function refreshFromPanel(mode = "force") {
+    if (disposed) return Promise.resolve(panelState());
+    if (mode === "keep-warm") {
+      if (transactions || quotaBatch || panelRefresh || backgroundRefresh || queuedForce) {
+        return Promise.resolve(panelState());
+      }
+      const candidates = accounts.map((account) => ({
+        account,
+        attempt: quotaAttempts.get(accountKey(account))
+      }));
+      if (candidates.length && !selectQuotaProbeCandidates(candidates, mode).length) {
+        return Promise.resolve(panelState());
+      }
+    }
+    if (backgroundRefresh) {
+      if (mode !== "force" || backgroundRefresh.mode === "force") return backgroundRefresh.request;
+      queuedForce ??= backgroundRefresh.request.catch(() => void 0).then(() => {
+        queuedForce = void 0;
+        return refreshFromPanel("force");
+      });
+      return queuedForce;
+    }
+    if (mode === "passive" && !shouldRevalidateQuota(accounts)) {
+      loadModels();
+      return Promise.resolve(panelState());
+    }
+    const request = Promise.resolve().then(async () => {
+      if (quotaBatch) await quotaBatch;
+      if (mutating) await serialize(async () => {
+      });
+      if (disposed) return;
+      const trusted = appliedRead;
+      const active = mode === "force" && !transactions && trusted?.generation === mutationGeneration && Date.now() - trusted.startedAt < DEFAULT_LIST_CACHE_TTL_MS ? accounts.find((a) => a.provider === "antigravity" && a.isActiveInOrca && a.email) : void 0;
+      const activeRead = active ? {
+        account: active,
+        generation: mutationGeneration,
+        timing: perfStart(),
+        result: readAntigravityQuota(active).catch(() => null)
+      } : void 0;
+      let read = getAccountRead(mode === "force");
+      await refreshPanel(read);
+      if (!disposed && read.generation !== mutationGeneration) {
+        if (mutating) await serialize(async () => {
+        });
+        if (disposed) return;
+        read = getAccountRead(mode === "force");
+        await refreshPanel(read);
+      }
+      if (read.generation !== mutationGeneration || disposed || mode === "force" && (!appliedRead?.force || appliedRead.id < read.id)) {
+        await activeRead?.result;
+        return;
+      }
+      await startQuotaRefresh(mode, [], void 0, activeRead);
+      if (!disposed && mode !== "keep-warm") loadModels();
+    }).finally(() => {
+      backgroundRefresh = void 0;
+      if (!disposed) {
+        drainQuotaKeys();
+        emit();
+      }
+    }).then(panelState);
+    refreshError = void 0;
+    backgroundRefresh = { mode, request };
+    return request;
   }
-  function fetchAllLocked() {
-    return updateAccounts(true);
+  function fetchAllLocked(read = getAccountRead()) {
+    return updateAccounts(read, true);
+  }
+  async function mutateProvider(mutate) {
+    if (disposed) throw new Error("Bloopie worker has stopped");
+    mutating = true;
+    mutationGeneration++;
+    invalidateAccountList();
+    try {
+      return await mutate();
+    } finally {
+      mutationGeneration++;
+      invalidateAccountList();
+      mutating = false;
+    }
   }
   async function runAutoSwitchLocked() {
     if (!settings.autoSwitchEnabled) return;
@@ -3786,12 +4505,16 @@ async function activate(orca, detectActive = detectProviderActive) {
     for (const provider of providers) {
       const adapter = adapterMap.get(provider);
       if (!adapter) continue;
+      const configured = settings.providerModels[provider];
+      if (provider === "antigravity" && configured && configured !== "auto-lightest") {
+        await refreshModels(adapter, true);
+      }
       const selection = selectForAutoSwitch(
         accounts,
         provider,
         settings,
         now,
-        (keys) => startQuotaRefresh(void 0, keys)
+        (keys) => startQuotaRefresh("passive", keys)
       );
       if (!selection.best || selection.active?.accountId === selection.best.accountId) continue;
       const providerActive = await detectActive(provider);
@@ -3800,8 +4523,9 @@ async function activate(orca, detectActive = detectProviderActive) {
         selection
       );
       if (!decision.shouldSwitch || !decision.to) continue;
-      const res = await switchAccount(adapter, decision.to.accountId);
-      if (res.ok) await fetchAllLocked();
+      const { accountId } = decision.to;
+      const res = await mutateProvider(() => switchAccount(adapter, accountId));
+      await fetchAllLocked(getAccountRead(true));
       if (res.ok && accounts.some(
         (a) => a.provider === provider && a.isActiveInOrca && a.accountId === decision.to?.accountId
       )) {
@@ -3818,29 +4542,46 @@ async function activate(orca, detectActive = detectProviderActive) {
   async function boopAccountLocked(target, force, automatic = false) {
     const adapter = adapterMap.get(target.provider);
     if (!adapter || !await adapter.isInstalled()) return "skipped";
-    return evaluateAndBoopAccount(target, {
-      adapter,
-      accounts,
-      settings,
-      state: persisted,
-      stateDir,
-      force,
-      log: logEvent,
-      automatic,
-      providerActive: adapter.supportsIsolatedProfile() && target.profileDir ? await detectActive(target.provider) : void 0
-    });
+    await refreshModels(adapter, true);
+    const latest = accounts.find((account) => accountKey(account) === accountKey(target));
+    if (!latest) return "skipped";
+    return evaluateAndBoopAccount(
+      {
+        ...latest,
+        availableModels: liveModels.get(adapter.id)?.models ?? latest.availableModels
+      },
+      {
+        adapter: {
+          ...adapter,
+          sendBoop: (account, options) => mutateProvider(() => adapter.sendBoop(account, options))
+        },
+        accounts,
+        settings,
+        state: persisted,
+        stateDir,
+        force,
+        log: logEvent,
+        automatic,
+        providerActive: adapter.supportsIsolatedProfile() && latest.profileDir ? await detectActive(latest.provider) : void 0
+      }
+    );
   }
   function transaction(fn) {
+    transactions++;
     return serialize(
       () => withDiskLock(stateDir, async () => {
+        if (disposed) throw new Error("Bloopie worker has stopped");
         persisted = await loadDiskState(stateDir, persisted);
         return fn();
       })
-    );
+    ).finally(() => {
+      transactions--;
+    });
   }
-  function refreshAll(automatic, inHours, manualBatch = false) {
+  function refreshAll(automatic, inHours, manualBatch = false, initialRead2) {
     return transaction(async () => {
-      await fetchAllLocked();
+      await fetchAllLocked(initialRead2);
+      if (disposed) return panelState();
       if (manualBatch || automatic && settings.autoBoopEnabled && inHours) {
         let booped = 0, failed = 0;
         for (const account of accounts) {
@@ -3851,7 +4592,7 @@ async function activate(orca, detectActive = detectProviderActive) {
           if (result === "booped") booped++;
           if (result === "failed") failed++;
         }
-        if (booped || failed) await fetchAllLocked();
+        if (booped || failed) await fetchAllLocked(getAccountRead(true));
         if (manualBatch || booped || failed) {
           const summary = `Boop batch: ${booped} booped, ${accounts.length - booped - failed} skipped, ${failed} failed`;
           const level = failed ? "error" : "info";
@@ -3871,7 +4612,7 @@ async function activate(orca, detectActive = detectProviderActive) {
       if (!target) throw new Error(`Account not found: ${key}`);
       const status = await boopAccountLocked(target, force);
       const reason = persisted.activity.at(-1)?.message;
-      if (status !== "skipped") await fetchAllLocked();
+      if (status !== "skipped") await fetchAllLocked(getAccountRead(true));
       await persist();
       emit();
       if (status === "failed") {
@@ -3883,11 +4624,12 @@ async function activate(orca, detectActive = detectProviderActive) {
   }
   async function switchOne(key) {
     return transaction(async () => {
+      await fetchAllLocked(getAccountRead(true));
       const target = accounts.find((a) => accountKey(a) === key);
       if (!target) throw new Error(`Account not found: ${key}`);
       const adapter = adapterMap.get(target.provider);
       if (!adapter) throw new Error(`Unknown provider: ${target.provider}`);
-      const res = await switchAccount(adapter, target.accountId);
+      const res = await mutateProvider(() => switchAccount(adapter, target.accountId));
       if (!res.ok) {
         const msg2 = `Switch failed for ${key}: ${res.error ?? "unknown error"}`;
         logEvent(msg2, "error");
@@ -3896,7 +4638,7 @@ async function activate(orca, detectActive = detectProviderActive) {
         emit();
         throw new Error(msg2);
       }
-      await fetchAllLocked();
+      await fetchAllLocked(getAccountRead(true));
       if (!accounts.some((a) => accountKey(a) === key && a.isActiveInOrca)) {
         const message = "Orca did not confirm the selected account. Refresh quotas to check.";
         logEvent(message, "error");
@@ -3906,7 +4648,8 @@ async function activate(orca, detectActive = detectProviderActive) {
         throw new Error(message);
       }
       const msg = `Switched ${target.provider} to ${target.label}`;
-      startQuotaRefresh(key);
+      void refreshModels(adapter);
+      startQuotaRefresh("force", [key], key);
       logEvent(msg, "info");
       await notify("Bloopie \xB7 Switched", msg, "info");
       await persist();
@@ -3936,8 +4679,8 @@ async function activate(orca, detectActive = detectProviderActive) {
       if (!settings.autoBoopEnabled || !isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd))
         return "deferred";
       const status = await boopAccountLocked(account, false, true);
+      if (status !== "skipped") await fetchAllLocked(getAccountRead(true));
       if (status === "booped") {
-        await fetchAllLocked();
         await persist();
         emit();
         await notify("Bloopie", `Dynamic boop fired for ${account.label}`, "info");
@@ -3959,7 +4702,11 @@ async function activate(orca, detectActive = detectProviderActive) {
       }),
       onPoll: async (ctx) => {
         await refreshAll(true, ctx.inActiveHours).catch((error) => orca.log(String(error)));
-      }
+      },
+      onKeepWarm: async () => {
+        await refreshFromPanel("keep-warm");
+      },
+      isKeepWarmBusy: () => !!(transactions || panelRefresh || quotaBatch || backgroundRefresh || queuedForce)
     },
     persisted.lastCheckAt || Date.now()
   );
@@ -3978,7 +4725,7 @@ async function activate(orca, detectActive = detectProviderActive) {
         wake,
         intervalMinutes: settings.pollIntervalMinutes,
         scriptPath: resolveCliBoopPath(),
-        logPath: path6.join(stateDir, "cli-boop.log"),
+        logPath: path7.join(stateDir, "cli-boop.log"),
         stateDir
       });
       const message = result.ok ? enabled ? "OS scheduler synced" : "OS scheduler removed" : `OS scheduler sync failed: ${result.error}`;
@@ -4008,10 +4755,17 @@ async function activate(orca, detectActive = detectProviderActive) {
     }),
     orca.panels.handle("boop.action", async (action) => {
       switch (action.type) {
-        case "state":
-          return accountLoadAttempted ? panelState() : panelOperation("refresh", refreshPanel);
+        case "state": {
+          const timing = perfStart();
+          const state = accountLoadAttempted || displayAccounts.length ? panelState() : await (panelRefresh ?? refreshPanel());
+          perfEnd("worker.state", timing);
+          return state;
+        }
         case "refresh":
-          return panelOperation("refresh", refreshFromPanel);
+          void refreshFromPanel(action.force === true ? "force" : "passive").catch(() => {
+            orca.log("Could not refresh Bloopie quotas");
+          });
+          return panelState();
         case "boopAll":
           return panelOperation("boopAll", () => refreshAll(false, true, true));
         case "boop":
@@ -4025,6 +4779,7 @@ async function activate(orca, detectActive = detectProviderActive) {
           return panelOperation(
             `meta:${action.key}`,
             () => transaction(async () => {
+              if (!accounts.some((a) => accountKey(a) === action.key)) await fetchAllLocked();
               if (!accounts.some((a) => accountKey(a) === action.key))
                 throw new Error("Unknown account");
               const prev = persisted.meta[action.key] ?? {
@@ -4037,6 +4792,10 @@ async function activate(orca, detectActive = detectProviderActive) {
                 ...typeof action.patch.customNote === "string" ? { customNote: action.patch.customNote } : prev.customNote !== void 0 ? { customNote: prev.customNote } : {}
               };
               accounts = applyMetaAndLedger(accounts, persisted, Date.now(), settings);
+              displayAccounts = displayAccounts.map(
+                (account) => accountKey(account) === action.key ? { ...account, ...persisted.meta[action.key] } : account
+              );
+              queueCacheWrite();
               updateSchedule();
               await persist();
               return emit();
@@ -4052,6 +4811,7 @@ async function activate(orca, detectActive = detectProviderActive) {
             () => transaction(async () => {
               persisted.uiViewState = sanitizeViewState(action.view);
               await persist();
+              queueCacheWrite();
               return emit();
             }),
             false
@@ -4068,6 +4828,7 @@ async function activate(orca, detectActive = detectProviderActive) {
       return "Bloopie: finished booping eligible idle accounts";
     }),
     orca.commands.register("boop.switchRecommended", async () => {
+      await refreshPanel(getAccountRead(true));
       const view = explore(accounts, persisted.uiViewState, settings, Date.now());
       if (!view.best) return "Bloopie: no eligible recommended account";
       await switchOne(accountKey(view.best));
@@ -4097,22 +4858,30 @@ async function activate(orca, detectActive = detectProviderActive) {
       return "Bloopie: panel opened";
     })
   );
-  activeCleanup = () => {
+  activeCleanup = async () => {
     disposed = true;
     scheduler.stop();
+    clearTimeout(quotaEmitTimer);
     for (const d of disposables) d.dispose();
     disposables.length = 0;
+    await cacheWrite;
   };
   updateSchedule();
-  void refreshPanel().catch((error) => orca.log(String(error)));
+  const initialRead = getAccountRead();
+  void refreshPanel(initialRead).then(() => {
+    if (!disposed && !backgroundRefresh) loadModels();
+  }).catch((error) => orca.log(String(error)));
   void refreshAll(
     true,
-    isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd)
+    isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd),
+    false,
+    initialRead
   ).catch((error) => orca.log(String(error)));
 }
 async function deactivate() {
-  activeCleanup?.();
+  const cleanup = activeCleanup;
   activeCleanup = null;
+  await cleanup?.();
 }
 export {
   deactivate,

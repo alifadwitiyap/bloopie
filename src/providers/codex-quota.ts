@@ -8,7 +8,7 @@ import {
   verifyProfileDir,
   withTempCwd,
 } from "./orca-accounts";
-import { resolveCliInvocation } from "./orca-cli";
+import { invalidateCliInvocation, resolveCliInvocation } from "./orca-cli";
 import type { AccountQuotaSnapshot } from "./types";
 
 export const DEFAULT_CODEX_QUOTA_TIMEOUT_MS = 10_000;
@@ -342,6 +342,13 @@ export async function readCodexQuota(
 
         const timer = setTimeout(() => finish(null), timeoutMs);
 
+        const onSpawnError = (error: unknown) => {
+          if (!options.spawnProcess && isRecord(error) && error.code === "ENOENT") {
+            invalidateCliInvocation(command);
+          }
+          finish(null);
+        };
+
         try {
           child = spawnFn(
             invocation.executable,
@@ -353,12 +360,12 @@ export async function readCodexQuota(
               windowsHide: true,
             },
           );
-        } catch {
-          finish(null);
+        } catch (error) {
+          onSpawnError(error);
           return;
         }
 
-        child.on("error", () => finish(null));
+        child.on("error", onSpawnError);
         child.on("exit", () => finish(null));
         child.stdin?.on("error", () => finish(null));
         child.stdout?.on("error", () => finish(null));

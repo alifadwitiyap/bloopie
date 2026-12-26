@@ -25,6 +25,8 @@ export function shouldStaggerBoop(
 
 // Node.js setTimeout clamps delays above 2^31 - 1 ms (~24.8 days).
 export const MAX_TIMEOUT_MS = 2_147_483_647;
+const KEEP_WARM_INTERVAL_MS = 7.5 * 60_000;
+const KEEP_WARM_POLL_GAP_MS = 60_000;
 
 export type DueOutcome = "done" | "retry" | "deferred";
 
@@ -45,6 +47,8 @@ export type SchedulerDeps = {
     context: { isRetry: boolean; inActiveHours: boolean },
   ) => Promise<DueOutcome>;
   onPoll: (context: { reason: "poll" | "wake"; inActiveHours: boolean }) => Promise<void>;
+  onKeepWarm?: () => Promise<void>;
+  isKeepWarmBusy?: () => boolean;
 };
 
 export function computeNextTargets(
@@ -98,12 +102,17 @@ export class DynamicScheduler {
   private readonly clearIntervalFn: (handle: unknown) => void;
   private readonly onDue: SchedulerDeps["onDue"];
   private readonly onPoll: SchedulerDeps["onPoll"];
+  private readonly onKeepWarm: SchedulerDeps["onKeepWarm"];
+  private readonly isKeepWarmBusy: SchedulerDeps["isKeepWarmBusy"];
 
   private settings: Settings;
   private accounts: Account[] = [];
   private timers = new Map<string, unknown>();
   private pending = new Map<string, ResetTarget>();
   private pollHandle: unknown = null;
+  private nextPollAt = Infinity;
+  private keepWarmHandle: unknown = null;
+  private keepWarmRunning = false;
   private retries = new Map<string, ResetTarget>();
   private armedSignature = "";
   private lastCheckAt: number;
@@ -120,6 +129,8 @@ export class DynamicScheduler {
       deps.clearIntervalFn ?? ((handle) => clearInterval(handle as NodeJS.Timeout));
     this.onDue = deps.onDue;
     this.onPoll = deps.onPoll;
+    this.onKeepWarm = deps.onKeepWarm;
+    this.isKeepWarmBusy = deps.isKeepWarmBusy;
     this.lastCheckAt = initialLastCheckAt ?? this.now();
   }
 
@@ -131,6 +142,9 @@ export class DynamicScheduler {
     this.accounts = accounts;
     if (this.stopped) return;
     if (changePoll) this.armPoll();
+    if (this.onKeepWarm && this.keepWarmHandle === null) {
+      this.keepWarmHandle = this.setIntervalFn(() => void this.keepWarm(), KEEP_WARM_INTERVAL_MS);
+    }
     this.armTargets();
   }
 
@@ -171,6 +185,10 @@ export class DynamicScheduler {
       this.clearIntervalFn(this.pollHandle);
       this.pollHandle = null;
     }
+    if (this.keepWarmHandle !== null) {
+      this.clearIntervalFn(this.keepWarmHandle);
+      this.keepWarmHandle = null;
+    }
   }
 
   private armPoll(): void {
@@ -179,9 +197,11 @@ export class DynamicScheduler {
       this.pollHandle = null;
     }
     const pollMs = this.settings.pollIntervalMinutes * 60_000;
+    this.nextPollAt = this.now() + pollMs;
     this.pollHandle = this.setIntervalFn(() => {
       if (this.stopped) return;
       const now = this.now();
+      this.nextPollAt = now + pollMs;
       this.lastCheckAt = now;
       void this.onPoll({
         reason: "poll",
@@ -192,6 +212,29 @@ export class DynamicScheduler {
         ),
       });
     }, pollMs);
+  }
+
+  private async keepWarm(): Promise<void> {
+    const now = this.now();
+    if (
+      this.stopped ||
+      !this.onKeepWarm ||
+      this.keepWarmRunning ||
+      !isWithinActiveHours(now, this.settings.activeHoursStart, this.settings.activeHoursEnd) ||
+      this.nextPollAt - now <= KEEP_WARM_POLL_GAP_MS ||
+      now - this.lastCheckAt <= KEEP_WARM_POLL_GAP_MS ||
+      this.isKeepWarmBusy?.()
+    )
+      return;
+
+    this.keepWarmRunning = true;
+    try {
+      await this.onKeepWarm();
+    } catch {
+      // Later ticks can retry a failed background refresh.
+    } finally {
+      this.keepWarmRunning = false;
+    }
   }
 
   private clearTargets(): void {

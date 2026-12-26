@@ -2,7 +2,6 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import {
   computeProviderHeroes,
-  displayAccount,
   findCrossedResets,
   nextClockDelayMs,
   STALE_FETCH_MS,
@@ -202,8 +201,8 @@ test("shouldRefreshForStale and isExpired detect stale, missing, and expired quo
   assert.equal(shouldRefreshForStale([], now), false);
 
   const fresh = account({ fetchedAt: at(0), fiveHourResetsAt: at(60), weeklyResetsAt: at(3000) });
-  assert.equal(shouldRefreshForStale([fresh], now + STALE_FETCH_MS), false);
-  assert.equal(shouldRefreshForStale([fresh], now + STALE_FETCH_MS + 1), true);
+  assert.equal(shouldRefreshForStale([fresh], now + STALE_FETCH_MS - 1), false);
+  assert.equal(shouldRefreshForStale([fresh], now + STALE_FETCH_MS), true);
   assert.equal(shouldRefreshForStale([account({ fetchedAt: "" })], now), true);
 
   assert.equal(isExpired(fresh, now), false);
@@ -237,19 +236,16 @@ test("findCrossedResets deduplicates triggered reset tokens and emits new reset 
   assert.deepEqual(findCrossedResets([rolled], now + 11 * 60_000, seen), [`${key}:5h:${at(10)}`]);
 });
 
-test("saving filters after refresh failure cannot revive stale numbers or ranking", () => {
-  const stale = account({ fetchedAt: at(-5) });
-  const cutoff = now - STALE_FETCH_MS;
-  const echoed = displayAccount({ ...stale }, cutoff, now);
-  assert.ok(echoed.readError);
-  assert.equal(computeProviderHeroes([echoed], defaults, now).ranks.size, 0);
-  assert.equal(displayAccount(account(), cutoff, now).readError, undefined);
-  assert.ok(displayAccount(account({ weeklyResetsAt: at(0) }), cutoff, now).readError);
-  assert.equal(
-    displayAccount({ ...stale, fiveHourResetsAt: at(0), weeklyResetsAt: at(60) }, cutoff, now)
-      .readError,
-    "No fresh quota reading available",
-  );
+test("expired quota stays visible on the active account and ineligible for recommendation", () => {
+  const expired = account({
+    isActiveInOrca: true,
+    fetchedAt: at(-5),
+    fiveHourResetsAt: at(0),
+  });
+  const { heroes, ranks } = computeProviderHeroes([expired], defaults, now);
+  assert.equal(heroes[0].active?.fiveHourRemainingPercent, expired.fiveHourRemainingPercent);
+  assert.equal(heroes[0].king, undefined);
+  assert.equal(ranks.size, 0);
 });
 
 test("adaptive clock picks nearest future reset/cooldown, caps at 60s, and pauses when hidden", () => {

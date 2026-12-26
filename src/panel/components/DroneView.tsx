@@ -1,13 +1,7 @@
 import { ChevronRight } from "lucide-preact";
-import { accountKey, type Ranked } from "../../shared/protocol";
-import {
-  accountDisplayName,
-  formatCountdown,
-  formatPercent,
-  isExpired,
-  providerDisplayName,
-} from "../format";
-import { ProviderIcon } from "./AccountRow";
+import { accountKey } from "../../shared/protocol";
+import { accountDisplayName, formatPercent, providerDisplayName } from "../format";
+import { ProviderIcon, resolveFiveHourDisplay, resolveWeeklyDisplay } from "./AccountRow";
 import type { HeroEntry } from "./HeroCard";
 
 export interface DroneViewProps {
@@ -15,26 +9,6 @@ export interface DroneViewProps {
   now: number;
   refreshing: boolean;
   onProvider: (provider: string) => void;
-}
-
-function hasFiniteNumber(value: number | null | undefined): value is number {
-  return value !== null && value !== undefined && Number.isFinite(value);
-}
-
-function isQuotaUnreadable(account: Ranked): boolean {
-  return account.status === "unreadable" || Boolean(account.readError);
-}
-
-function getQuotaState(
-  account: Ranked | undefined,
-  now: number,
-  refreshing: boolean,
-): "refreshing" | "none" | "error" | "expired" | "ok" {
-  if (refreshing) return "refreshing";
-  if (!account) return "none";
-  if (isQuotaUnreadable(account)) return "error";
-  if (isExpired(account, now)) return "expired";
-  return "ok";
 }
 
 function getReadinessCopy(
@@ -70,23 +44,9 @@ export function DroneView({ heroes, now, refreshing, onProvider }: DroneViewProp
         const headingId = `drone-provider-${entry.provider}`;
         const active = entry.active;
         const activeName = active ? accountDisplayName(active) : null;
-        const quotaState = getQuotaState(active, now, refreshing);
-
-        const fiveHourPercent =
-          quotaState === "ok" && active && hasFiniteNumber(active.fiveHourRemainingPercent)
-            ? formatPercent(active.fiveHourRemainingPercent)
-            : null;
-        const fiveHourCountdown =
-          quotaState === "ok" && active ? formatCountdown(active.fiveHourResetsAt, now) : "--";
-
-        const weeklyPercent =
-          quotaState === "ok" && active && hasFiniteNumber(active.weeklyRemainingPercent)
-            ? formatPercent(active.weeklyRemainingPercent)
-            : null;
-        const weeklyCountdown =
-          quotaState === "ok" && active && weeklyPercent !== null
-            ? formatCountdown(active.weeklyResetsAt, now)
-            : "--";
+        const unreadable = active && (active.status === "unreadable" || Boolean(active.readError));
+        const five = active ? resolveFiveHourDisplay(active, now) : null;
+        const weekly = active ? resolveWeeklyDisplay(active, now, !unreadable) : null;
 
         const readiness = getReadinessCopy(entry, refreshing);
         const nextName = entry.next ? accountDisplayName(entry.next) : null;
@@ -115,11 +75,7 @@ export function DroneView({ heroes, now, refreshing, onProvider }: DroneViewProp
 
             <span class="flex w-full min-w-0 items-baseline justify-between gap-[6px] text-[12px] leading-[1.25]">
               <span class="shrink-0 font-normal text-ink-muted">Swimming Now</span>
-              {refreshing ? (
-                <span class="min-w-0 truncate text-right font-normal text-ink-muted">
-                  Refreshing...
-                </span>
-              ) : activeName ? (
+              {activeName ? (
                 <span class="min-w-0 truncate text-right font-medium text-ink" title={activeName}>
                   {activeName}
                 </span>
@@ -130,71 +86,54 @@ export function DroneView({ heroes, now, refreshing, onProvider }: DroneViewProp
               )}
             </span>
 
-            {active ? (
+            {five && weekly ? (
               <span class="grid w-full min-w-0 grid-cols-[46px_minmax(0,1fr)_auto] items-baseline gap-x-[6px] gap-y-[2px] border-t border-line/70 pt-[4px] text-[12px] leading-[1.25]">
                 <span class="font-normal text-ink-muted">5h</span>
-                {quotaState === "refreshing" ? (
-                  <>
-                    <span class="tabular-nums font-normal text-ink-muted">--</span>
-                    <span />
-                  </>
-                ) : quotaState === "error" || quotaState === "expired" ? (
-                  <>
-                    <span
-                      class={`truncate font-medium ${quotaState === "error" ? "text-danger" : "text-ink-muted"}`}
-                    >
-                      {quotaState === "error" ? "Read error" : "Unavailable"}
-                    </span>
-                    <span />
-                  </>
-                ) : fiveHourPercent !== null ? (
+                {five.remaining !== null ? (
                   <>
                     <span class="truncate tabular-nums font-semibold text-ink">
-                      {fiveHourPercent}
+                      {formatPercent(five.remaining)}
+                      {five.historical || five.expired ? " last read" : ""}
                     </span>
                     <span class="shrink-0 tabular-nums font-normal text-ink-muted">
-                      {fiveHourCountdown !== "--" ? fiveHourCountdown : ""}
+                      {five.expired
+                        ? "Reset passed"
+                        : five.countdown !== "--"
+                          ? five.countdown
+                          : ""}
                     </span>
                   </>
                 ) : (
                   <>
-                    <span class="truncate font-normal text-ink-muted">Unavailable</span>
+                    <span class="truncate font-normal text-ink-muted">
+                      {five.expired ? "Reset passed" : unreadable ? "Read error" : "Unavailable"}
+                    </span>
                     <span />
                   </>
                 )}
 
-                {quotaState === "refreshing" ? (
-                  <>
-                    <span class="font-normal text-ink-muted">Weekly</span>
-                    <span class="tabular-nums font-normal text-ink-muted">--</span>
-                    <span />
-                  </>
-                ) : quotaState === "error" || quotaState === "expired" ? (
-                  <>
-                    <span class="font-normal text-ink-muted">Weekly</span>
-                    <span
-                      class={`truncate font-medium ${quotaState === "error" ? "text-danger" : "text-ink-muted"}`}
-                    >
-                      {quotaState === "error" ? "Read error" : "Unavailable"}
-                    </span>
-                    <span />
-                  </>
-                ) : weeklyPercent !== null ? (
+                {weekly.kind === "fresh" || weekly.kind === "history" ? (
                   <>
                     <span class="font-normal text-ink-muted">Weekly</span>
                     <span class="truncate tabular-nums font-semibold text-ink">
-                      {weeklyPercent}
+                      {weekly.percent}
+                      {weekly.kind === "history" ? " last read" : ""}
                     </span>
                     <span class="shrink-0 tabular-nums font-normal text-ink-muted">
-                      {weeklyCountdown !== "--" ? weeklyCountdown : ""}
+                      {weekly.countdown !== "--" ? weekly.countdown : ""}
                     </span>
                   </>
+                ) : weekly.kind === "awaiting" && weekly.lastPercent ? (
+                  <>
+                    <span class="font-normal text-ink-muted">Weekly</span>
+                    <span class="truncate tabular-nums font-semibold text-ink">
+                      {weekly.lastPercent} last read
+                    </span>
+                    <span class="shrink-0 text-ink-muted">Reset passed</span>
+                  </>
                 ) : (
-                  <span
-                    class="col-span-3 truncate font-normal text-ink-muted"
-                    title="Weekly unverified"
-                  >
-                    Weekly unverified
+                  <span class="col-span-3 truncate font-normal text-ink-muted">
+                    {weekly.kind === "awaiting" ? "Weekly reset passed" : "Weekly unverified"}
                   </span>
                 )}
               </span>
@@ -223,9 +162,7 @@ export function DroneView({ heroes, now, refreshing, onProvider }: DroneViewProp
 
             <span class="flex w-full min-w-0 items-baseline justify-between gap-[6px] text-[12px] leading-[1.25]">
               <span class="shrink-0 font-normal text-ink-muted">Next Dive #2</span>
-              {refreshing ? (
-                <span class="min-w-0 truncate text-right font-normal text-ink-muted">--</span>
-              ) : nextName ? (
+              {nextName ? (
                 <span
                   class="min-w-0 truncate text-right font-normal text-ink"
                   title={nextIsIdle ? `${nextName} · Manual backup` : nextName}

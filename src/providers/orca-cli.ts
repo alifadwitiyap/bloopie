@@ -23,7 +23,7 @@ import { type BuildSnapshotsOptions, buildProviderSnapshots } from "./snapshot-b
 import type { ProviderAdapter } from "./types";
 
 export const DEFAULT_CLI_TIMEOUT_MS = 20_000;
-export const DEFAULT_LIST_CACHE_TTL_MS = 2_000;
+export const DEFAULT_LIST_CACHE_TTL_MS = 5_000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 
 export interface CatalogModel {
@@ -289,7 +289,56 @@ export function sanitizeExtraArgs(extraArgs: string[] | undefined): string[] {
   return extraArgs.filter((arg) => typeof arg === "string" && !arg.includes("\0"));
 }
 
+type CliInvocation = { executable: string; prefix: string[] };
+
+function newResolutionCache(key: string) {
+  return {
+    key,
+    revision: 0,
+    executables: new Map<string, string>(),
+    invocations: new Map<string, CliInvocation>(),
+  };
+}
+
+let resolutionCache = newResolutionCache("");
+
+function getResolutionCache() {
+  const key = JSON.stringify([
+    process.env.PATH,
+    process.env.ORCA_CLI_COMMAND,
+    process.cwd(),
+    ...(process.platform === "linux" ? [os.homedir(), getOrcaDataRoot()] : []),
+  ]);
+  if (resolutionCache.key !== key) resolutionCache = newResolutionCache(key);
+  return resolutionCache;
+}
+
+export function invalidateCliInvocation(command: string): void {
+  const { executables, invocations } = getResolutionCache();
+  const executable = invocations.get(command)?.executable ?? executables.get(command);
+  resolutionCache.revision++;
+  executables.delete(command);
+  invocations.delete(command);
+  if (!executable) return;
+  for (const [alias, resolved] of executables) {
+    if (resolved === executable) executables.delete(alias);
+  }
+  for (const [alias, invocation] of invocations) {
+    if (invocation.executable === executable) invocations.delete(alias);
+  }
+}
+
 export async function resolveExecutable(command: string): Promise<string | null> {
+  const cache = getResolutionCache();
+  const cached = cache.executables.get(command);
+  if (cached) return cached;
+  const revision = cache.revision;
+  const executable = await findExecutable(command);
+  if (executable && cache.revision === revision) cache.executables.set(command, executable);
+  return executable;
+}
+
+async function findExecutable(command: string): Promise<string | null> {
   if (command.includes(path.sep) || command.includes("/")) {
     try {
       await access(command, constants.X_OK);
@@ -343,9 +392,22 @@ async function resolveOrcaExecutable(): Promise<string | null> {
   return (await resolveExecutable("orca-ide")) ?? (await resolveExecutable("orca"));
 }
 
-export async function resolveCliInvocation(
-  command: string,
-): Promise<{ executable: string; prefix: string[] } | null> {
+export async function resolveCliInvocation(command: string): Promise<CliInvocation | null> {
+  const cache = getResolutionCache();
+  const cached = cache.invocations.get(command);
+  if (cached) return { executable: cached.executable, prefix: [...cached.prefix] };
+  const revision = cache.revision;
+  const invocation = await findCliInvocation(command);
+  if (invocation && cache.revision === revision) {
+    cache.invocations.set(command, {
+      executable: invocation.executable,
+      prefix: [...invocation.prefix],
+    });
+  }
+  return invocation;
+}
+
+async function findCliInvocation(command: string): Promise<CliInvocation | null> {
   const executable =
     command === "orca" ? await resolveOrcaExecutable() : await resolveExecutable(command);
   if (executable) return { executable, prefix: [] };
@@ -397,7 +459,8 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
         maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf8",
       },
-      (error, stdout, stderr) =>
+      (error, stdout, stderr) => {
+        if (error?.code === "ENOENT") invalidateCliInvocation(command);
         resolve(
           error
             ? {
@@ -410,7 +473,8 @@ export async function runCli(command: string, args: string[], options: RunCliOpt
                     }`,
               }
             : { ok: true, stdout },
-        ),
+        );
+      },
     );
     child.stdin?.on("error", () => undefined);
     child.stdin?.end();
@@ -426,27 +490,29 @@ export async function withTempCwd<T>(fn: (cwd: string) => Promise<T>): Promise<T
   }
 }
 
-let cachedList: {
-  at: number;
-  result: { data: RawAccountListResult | null; error?: string };
-} | null = null;
-let inFlightList: Promise<{ data: RawAccountListResult | null; error?: string }> | null = null;
+type AccountListResponse = { data: RawAccountListResult | null; rawJson?: string; error?: string };
 
-export function invalidateAccountListCache(): void {
+let cachedList: { at: number; result: AccountListResponse } | null = null;
+let inFlightList: { at: number; request: Promise<AccountListResponse> } | null = null;
+
+export function invalidateAccountList(): void {
   cachedList = null;
   inFlightList = null;
 }
 
+export { invalidateAccountList as invalidateAccountListCache };
+
 export async function fetchOrcaAccountList(options?: {
   forceRefresh?: boolean;
+  independent?: boolean;
   timeoutMs?: number;
-}): Promise<{ data: RawAccountListResult | null; error?: string }> {
+}): Promise<AccountListResponse> {
   const now = Date.now();
-  if (!options?.forceRefresh && cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) {
-    return cachedList.result;
-  }
-  if (!options?.forceRefresh && inFlightList) {
-    return inFlightList;
+  if (!options?.forceRefresh && !options?.independent) {
+    if (cachedList && now - cachedList.at < DEFAULT_LIST_CACHE_TTL_MS) return cachedList.result;
+    if (inFlightList && now - inFlightList.at < DEFAULT_LIST_CACHE_TTL_MS) {
+      return inFlightList.request;
+    }
   }
 
   const request = (async () => {
@@ -466,16 +532,17 @@ export async function fetchOrcaAccountList(options?: {
     if (!parsed) {
       return { data: null, error: "Invalid JSON from orca account list --json" };
     }
-    return { data: parsed };
+    return { data: parsed, rawJson: res.stdout };
   })();
 
-  inFlightList = request;
+  const flight = { at: now, request };
+  inFlightList = flight;
   try {
     const result = await request;
-    if (result.data && inFlightList === request) cachedList = { at: Date.now(), result };
+    if (result.data && inFlightList === flight) cachedList = { at: now, result };
     return result;
   } finally {
-    if (inFlightList === request) {
+    if (inFlightList === flight) {
       inFlightList = null;
     }
   }
@@ -513,7 +580,7 @@ export async function selectOrcaAccount(
     ["account", "select", "--agent", agentId, "--account", accountId],
     { timeoutMs },
   );
-  invalidateAccountListCache();
+  invalidateAccountList();
   if (!res.ok) {
     return { ok: false, error: res.error || "Failed to switch account in Orca" };
   }
@@ -554,9 +621,9 @@ export function createAdapter(
     switchAccount: (accountId) => selectOrcaAccount(id, accountId),
     async fetchAccounts(options) {
       const [list, readings, availableModels] = await Promise.all([
-        fetchOrcaAccountList(),
+        options?.accountList ?? fetchOrcaAccountList(),
         options?.readings ?? readUsageReadings(),
-        listAvailableModels(),
+        options?.availableModels ?? listAvailableModels(),
       ]);
       const listResult = list.data;
       if (!listResult) throw new Error(list.error ?? "Unable to list Orca accounts");
@@ -640,7 +707,7 @@ export function createAdapter(
           timeoutMs: options.timeoutMs,
         }),
       );
-      if (id === "antigravity") invalidateAccountListCache();
+      if (id === "antigravity") invalidateAccountList();
       return {
         ...base,
         status: result.ok ? "booped" : "failed",
