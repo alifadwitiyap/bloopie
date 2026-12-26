@@ -5,7 +5,14 @@ export const WEEKLY_READING_MAX_AGE_MS = 60 * 60 * 1000;
 
 export type AccountMeta = { isShared: boolean; excludedFromAutoBoop: boolean; customNote?: string };
 export type Account = AccountQuotaSnapshot &
-  AccountMeta & { needsCheck?: boolean; cooldownUntil?: number };
+  AccountMeta & {
+    needsCheck?: boolean;
+    cooldownUntil?: number;
+    rolloverEligible?: boolean;
+    rolloverLastBoopAt?: number;
+    rolloverCycleBlocked?: boolean;
+    rolloverQueuedUntil?: number;
+  };
 export const accountKey = (a: Pick<Account, "provider" | "accountId">) =>
   `${a.provider}:${a.accountId}`;
 
@@ -42,7 +49,7 @@ export type Ranked = Account & {
   status: "idle" | "active" | "limit" | "needs_check" | "unreadable";
   staleReset?: boolean;
 };
-export type Group = { label: string; accounts: Ranked[] };
+export type Group = { label: string; accounts: Ranked[]; defaultCollapsed?: boolean };
 export type Exploration = { groups: Group[]; matched: number; best?: Ranked; active?: Ranked };
 export type Activity = { at: number; message: string; level: "info" | "warning" | "error" };
 export type PanelState = {
@@ -60,7 +67,8 @@ export type PanelState = {
   osScheduled: boolean;
 };
 export type Action =
-  | { type: "state" | "boopAll" }
+  | { type: "state" }
+  | { type: "boopAll"; bypassRollover?: boolean }
   | { type: "refresh"; force?: boolean }
   | { type: "boop"; key: string; force?: boolean }
   | { type: "switch"; key: string }
@@ -188,6 +196,10 @@ const readAccount = fields<PanelSnapshot["accounts"][number]>({
   customNote: optional(text),
   needsCheck: optional(bool),
   cooldownUntil: optional(finite),
+  rolloverEligible: optional(bool),
+  rolloverLastBoopAt: optional(finite),
+  rolloverCycleBlocked: optional(bool),
+  rolloverQueuedUntil: optional(finite),
 });
 const readView = fields<ViewState>({
   providers: strings,

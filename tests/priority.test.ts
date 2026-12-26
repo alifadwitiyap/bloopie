@@ -9,6 +9,61 @@ import {
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
+test("weekly pressure leads Tier 1B and balances five-hour urgency in Tier 3A", () => {
+  const input = [
+    account({ accountId: "urgent", fiveHourResetsAt: at(30) }),
+    account({ accountId: "weekly-low", weeklyRemainingPercent: 25, weeklyResetsAt: at(1080) }),
+    account({ accountId: "weekly-high", weeklyRemainingPercent: 80, weeklyResetsAt: at(1200) }),
+    account({ accountId: "normal-late", weeklyResetsAt: at(8640), fiveHourResetsAt: at(100) }),
+    account({ accountId: "normal-pressure", weeklyResetsAt: at(1500), fiveHourResetsAt: at(220) }),
+    account({
+      accountId: "normal-no-weekly",
+      weeklyRemainingPercent: null,
+      weeklyResetsAt: null,
+      fiveHourResetsAt: at(80),
+    }),
+  ];
+  for (const ordering of [input, [...input].reverse()]) {
+    assert.deepEqual(
+      rankAccounts(ordering, defaults, now).map((item) => item.accountId),
+      ["urgent", "weekly-high", "weekly-low", "normal-pressure", "normal-late", "normal-no-weekly"],
+    );
+  }
+});
+
+test("Tier 3A comparisons are transitive across mixed known and null weekly quota", () => {
+  const best = account({
+    accountId: "pressure",
+    weeklyResetsAt: at(1500),
+    fiveHourResetsAt: at(220),
+  });
+  const middle = account({
+    accountId: "missing",
+    weeklyRemainingPercent: null,
+    weeklyResetsAt: null,
+    fiveHourResetsAt: at(70),
+  });
+  const worst = account({ accountId: "late", weeklyResetsAt: at(8640), fiveHourResetsAt: at(180) });
+  const [a, b, c] = [best, middle, worst].map((item) => rankAccount(item, defaults, now));
+  assert.deepEqual([a.tier, b.tier, c.tier], ["3A", "3A", "3A"]);
+  assert.ok(compareRanked(a, b, now) < 0);
+  assert.ok(compareRanked(b, c, now) < 0);
+  assert.ok(compareRanked(a, c, now) < 0);
+  for (const order of [
+    [a, b, c],
+    [a, c, b],
+    [b, a, c],
+    [b, c, a],
+    [c, a, b],
+    [c, b, a],
+  ]) {
+    assert.deepEqual(
+      order.sort((x, y) => compareRanked(x, y, now)),
+      [a, b, c],
+    );
+  }
+});
+
 test("all tiers rank in specified order and weekly limits urgent priority", () => {
   const input = [
     account({ accountId: "idle", fiveHourUsedPercent: 0 }),

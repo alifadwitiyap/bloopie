@@ -27,7 +27,7 @@ export function AccountGroup({
   onUpdateMeta,
   refreshing,
 }: AccountGroupProps) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(!group.defaultCollapsed);
   const label = translateGroupLabel(group.label);
   const idleCount = group.accounts.filter((acc) => acc.status === "idle").length;
 

@@ -123,6 +123,7 @@ function expiringReset(account: Ranked, now: number): number | null {
 export function classifyBucket(account: Ranked, settings: Settings, now: number): SelectionBucket {
   const { fiveHourRemainingPercent, weeklyRemainingPercent, effectiveRemainingPercent } = account;
   if (
+    account.excludedFromAutoBoop ||
     account.readError ||
     account.status !== "active" ||
     account.staleReset ||

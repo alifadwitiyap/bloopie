@@ -139,18 +139,19 @@ export function explore(
     return matchesSearch(account, searchNeedle);
   });
 
-  const sorted = [...filtered].sort(cmp);
+  const sorted = filtered.sort(cmp).filter((account) => !account.excludedFromAutoBoop);
+  const excluded = filtered.filter((account) => account.excludedFromAutoBoop);
+  const result = (groups: Group[]): Exploration => {
+    if (excluded.length > 0)
+      groups.push({ label: "Excluded", accounts: excluded, defaultCollapsed: true });
+    return { groups, matched: filtered.length, best, active };
+  };
   if (sorted.length === 0) {
-    return { groups: [], matched: 0, best, active };
+    return result([]);
   }
 
   if (view.groupBy === "none") {
-    return {
-      groups: [{ label: "All", accounts: sorted }],
-      matched: sorted.length,
-      best,
-      active,
-    };
+    return result([{ label: "All", accounts: sorted }]);
   }
 
   if (view.groupBy === "provider") {
@@ -163,7 +164,7 @@ export function explore(
     const groups = [...map.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([label, items]) => ({ label, accounts: items }));
-    return { groups, matched: sorted.length, best, active };
+    return result(groups);
   }
 
   if (view.groupBy === "tier") {
@@ -173,7 +174,7 @@ export function explore(
       list.push(account);
       map.set(account.tier, list);
     }
-    return { groups: sortGroupsByTier(map, cmp), matched: sorted.length, best, active };
+    return result(sortGroupsByTier(map, cmp));
   }
 
   if (view.groupBy === "ownership") {
@@ -182,7 +183,7 @@ export function explore(
     const groups: Group[] = [];
     if (shared.length > 0) groups.push({ label: "Shared", accounts: shared });
     if (personal.length > 0) groups.push({ label: "Personal", accounts: personal });
-    return { groups, matched: sorted.length, best, active };
+    return result(groups);
   }
 
   // groupBy === "model": project each matching pool, falling back to "All Models".
@@ -209,5 +210,5 @@ export function explore(
   const groups = [...map.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([label, items]) => ({ label, accounts: items.sort(cmp) }));
-  return { groups, matched: sorted.length, best, active };
+  return result(groups);
 }

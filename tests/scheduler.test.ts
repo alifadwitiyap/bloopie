@@ -4,6 +4,46 @@ import { computeNextTargets, DynamicScheduler } from "../src/core/scheduler";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
+test("queued Rollover arms an exact anchored timer across snapshot refreshes", async () => {
+  let clock = now;
+  const due: string[] = [];
+  const timers = new Map<number, () => void>();
+  const settings = { ...defaults, staggeredBoopMinutes: 90 };
+  const accounts = [
+    account({ accountId: "active", fiveHourResetsAt: at(270) }),
+    account({ accountId: "idle", fiveHourResetsAt: null, fiveHourUsedPercent: 0 }),
+  ];
+  const scheduler = new DynamicScheduler(settings, {
+    now: () => clock,
+    setTimeoutFn: (fn, delay) => {
+      timers.set(clock + delay, fn);
+      return clock + delay;
+    },
+    clearTimeoutFn: (handle) => {
+      timers.delete(handle as number);
+    },
+    setIntervalFn: () => 0,
+    clearIntervalFn: () => {},
+    onDue: async (target) => {
+      due.push(target.key);
+      return "done";
+    },
+    onPoll: async () => {},
+  });
+  const opens = now + 60 * 60_000;
+  scheduler.update(settings, accounts, {});
+  assert.ok(timers.has(opens));
+  clock += 15 * 60_000;
+  scheduler.update(settings, accounts, {});
+  assert.ok(timers.has(opens));
+  clock = opens;
+  scheduler.update(settings, accounts, {});
+  timers.get(opens)?.();
+  await Promise.resolve();
+  assert.deepEqual(due, ["claude:idle"]);
+  scheduler.stop();
+});
+
 test("targets buffer resets, exclude placeholders and include exhausted weekly resets", () => {
   assert.equal(
     computeNextTargets([account({ fiveHourResetsAt: at(90) })], defaults, now)[0].fireAt,

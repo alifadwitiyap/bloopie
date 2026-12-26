@@ -4,6 +4,19 @@ import { selectBestAccount } from "../src/core/selector";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
+test("an excluded account remains visible as active and is never recommended", () => {
+  const excluded = account({
+    accountId: "parked",
+    excludedFromAutoBoop: true,
+    isActiveInOrca: true,
+    fiveHourResetsAt: at(20),
+  });
+  const result = selectBestAccount([excluded, account()], defaults, now);
+  assert.equal(result.active?.accountId, "parked");
+  assert.equal(result.active?.bucket, "ineligible");
+  assert.equal(result.best?.accountId, "a");
+});
+
 test("stale resets are ineligible at and before now", () => {
   for (const reset of [at(-1), at(0)]) {
     const result = selectBestAccount(

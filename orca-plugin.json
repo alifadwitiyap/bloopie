@@ -165,7 +165,7 @@
         "title": "Staggered boop minutes",
         "type": "integer",
         "default": 0,
-        "description": "Space automatic boops for Personal accounts within each provider. Zero disables staggering.",
+        "description": "Legacy Rollover gap in minutes for providers without an explicit strategy. Zero disables the fallback.",
         "minimum": 0,
         "maximum": 180
       },
@@ -245,6 +245,13 @@
         "type": "string",
         "default": "ok",
         "description": "Minimal prompt sent to start a 5h window"
+      },
+      {
+        "key": "providerStrategies",
+        "title": "Provider Bloop strategies",
+        "type": "string",
+        "default": "{}",
+        "description": "Map of provider ID to Instant or Rollover mode and an optional manual gap (1–180 minutes)"
       },
       {
         "key": "providerModels",

@@ -1,8 +1,8 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Disposable, JsonValue, OrcaWorkerApi } from "orca/worker";
-import { boopQuota, explore } from "./core/explore";
-import { isWithinActiveHours } from "./core/guard";
+import { explore } from "./core/explore";
+import { deriveCycleKey, isRecoveryPending, isWithinActiveHours } from "./core/guard";
 import { isOsScheduleEnabled, syncOsSchedule } from "./core/os-scheduler";
 import { loadPanelCache, MODEL_CATALOG_TTL_MS, savePanelCache } from "./core/panel-cache";
 import { runQuotaProbePool } from "./core/probe-pool";
@@ -14,7 +14,12 @@ import {
   selectQuotaProbeCandidates,
   shouldRevalidateQuota,
 } from "./core/quota-refresh";
-import { applyMetaAndLedger, evaluateAndBoopAccount } from "./core/runner-core";
+import { computeRolloverPlan } from "./core/rollover";
+import {
+  applyMetaAndLedger,
+  evaluateAndBoopAccount,
+  rolloverQuotaAccounts,
+} from "./core/runner-core";
 import { type DueOutcome, DynamicScheduler, type ResetTarget } from "./core/scheduler";
 import { selectBestAccount } from "./core/selector";
 import {
@@ -61,7 +66,7 @@ function resolveCliBoopPath(): string {
 }
 
 function toHostSettingValue(key: keyof Settings, value: Settings[keyof Settings]): JsonValue {
-  if (key === "providerModels" || key === "providerCustomArgs") {
+  if (key === "providerModels" || key === "providerCustomArgs" || key === "providerStrategies") {
     return JSON.stringify(value);
   }
   return value as JsonValue;
@@ -295,12 +300,47 @@ export default async function activate(
 
   function panelState(): PanelState {
     const quotaDeadline = quotaBatch ? undefined : dueQuotaAccounts()[0]?.at;
+    const now = Date.now();
+    const projected = rolloverQuotaAccounts(accounts, settings, now);
+    const projectedByKey = new Map(projected.map((account) => [accountKey(account), account]));
+    const liveKeys = new Set(accounts.map(accountKey));
+    const rollover = new Map(
+      [...new Set(projected.map((account) => account.provider))].map((provider) => [
+        provider,
+        computeRolloverPlan(provider, projected, settings, persisted.ledger, now),
+      ]),
+    );
     const state: PanelState = {
       accounts: displayAccounts.map(
-        ({ profileDir: _profileDir, workspaceAccountId: _workspaceAccountId, ...a }) => ({
-          ...a,
-          availableModels: models[a.provider]?.length ? models[a.provider] : a.availableModels,
-        }),
+        ({
+          profileDir: _profileDir,
+          workspaceAccountId: _workspaceAccountId,
+          rolloverQueuedUntil: _cachedQueue,
+          ...a
+        }) => {
+          const key = accountKey(a);
+          const quota = projectedByKey.get(key);
+          const record = persisted.ledger[key];
+          const plan = rollover.get(a.provider);
+          const entry = plan?.entries.get(key);
+          return {
+            ...a,
+            availableModels: models[a.provider]?.length ? models[a.provider] : a.availableModels,
+            ...(liveKeys.has(key) || a.readError
+              ? { rolloverEligible: !!quota && quota.rolloverEligible !== false }
+              : {}),
+            ...(quota && record
+              ? {
+                  rolloverLastBoopAt: record.lastBoopAt,
+                  rolloverCycleBlocked:
+                    record.recoveryAttemptedAt === record.lastBoopAt ||
+                    (record.lastCycleKey === deriveCycleKey(quota, now) &&
+                      !isRecoveryPending(record)),
+                }
+              : {}),
+            ...(entry?.status === "queued" ? { rolloverQueuedUntil: entry.nextBoopAt } : {}),
+          };
+        },
       ),
       accountLoadError,
       refreshError,
@@ -937,6 +977,8 @@ export default async function activate(
     target: Account,
     force: boolean,
     automatic = false,
+    bypassRollover = false,
+    onRolloverQueued?: () => void,
   ): Promise<"booped" | "skipped" | "failed"> {
     const adapter = adapterMap.get(target.provider);
     if (!adapter || !(await adapter.isInstalled())) return "skipped";
@@ -959,6 +1001,8 @@ export default async function activate(
         state: persisted,
         stateDir,
         force,
+        bypassRollover,
+        onRolloverQueued,
         log: logEvent,
         automatic,
         providerActive:
@@ -985,15 +1029,17 @@ export default async function activate(
   function refreshAll(
     automatic: boolean,
     inHours: boolean,
-    manualBatch = false,
+    manualBatch?: { bypassRollover: boolean; reportQueued?: (count: number) => void },
     initialRead?: AccountRead,
   ): Promise<PanelState> {
     return transaction(async () => {
       await fetchAllLocked(initialRead);
       if (disposed) return panelState();
       if (manualBatch || (automatic && settings.autoBoopEnabled && inHours)) {
+        const batchSize = accounts.length;
         let booped = 0,
-          failed = 0;
+          failed = 0,
+          queued = 0;
         for (const account of accounts) {
           if (!manualBatch && scheduler.awaitingVerification(accountKey(account))) continue;
           if (
@@ -1002,17 +1048,24 @@ export default async function activate(
               !isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd))
           )
             break;
-          const result = await boopAccountLocked(account, false, !manualBatch);
+          const result = await boopAccountLocked(
+            account,
+            false,
+            !manualBatch,
+            manualBatch?.bypassRollover,
+            () => queued++,
+          );
           if (result === "booped") booped++;
           if (result === "failed") failed++;
         }
         if (booped || failed) await fetchAllLocked(getAccountRead(true));
         if (manualBatch || booped || failed) {
-          const summary = `Boop batch: ${booped} booped, ${accounts.length - booped - failed} skipped, ${failed} failed`;
+          const summary = `Boop batch: ${booped} booped, ${batchSize - booped - failed - queued} skipped, ${failed} failed${queued ? `, ${queued} queued by Rollover` : ""}`;
           const level = failed ? "error" : "info";
           logEvent(summary, level);
           await notify("Bloopie", summary, level);
         }
+        manualBatch?.reportQueued?.(queued);
       }
       if (!manualBatch) await runAutoSwitchLocked();
       await persist();
@@ -1025,7 +1078,7 @@ export default async function activate(
       await fetchAllLocked();
       const target = accounts.find((a) => accountKey(a) === key);
       if (!target) throw new Error(`Account not found: ${key}`);
-      const status = await boopAccountLocked(target, force);
+      const status = await boopAccountLocked(target, force, false, true);
       const reason = persisted.activity.at(-1)?.message;
       if (status !== "skipped") await fetchAllLocked(getAccountRead(true));
       await persist();
@@ -1147,7 +1200,8 @@ export default async function activate(
   function updateSchedule() {
     scheduler.update(
       settings,
-      accounts.map((a) => boopQuota(a, settings)),
+      rolloverQuotaAccounts(accounts, settings, Date.now()),
+      persisted.ledger,
     );
   }
 
@@ -1210,7 +1264,9 @@ export default async function activate(
           });
           return panelState();
         case "boopAll":
-          return panelOperation("boopAll", () => refreshAll(false, true, true));
+          return panelOperation("boopAll", () =>
+            refreshAll(false, true, { bypassRollover: action.bypassRollover === true }),
+          );
         case "boop":
           return panelOperation(`boop:${action.key}`, () =>
             boopOne(action.key, action.force === true),
@@ -1280,8 +1336,14 @@ export default async function activate(
       }
     }),
     orca.commands.register("boop.boopAll", async () => {
-      await refreshAll(false, true, true);
-      return "Bloopie: finished booping eligible idle accounts";
+      let queued = 0;
+      await refreshAll(false, true, {
+        bypassRollover: false,
+        reportQueued: (count) => {
+          queued = count;
+        },
+      });
+      return `Bloopie: finished booping eligible idle accounts${queued ? `, ${queued} queued by Rollover` : ""}`;
     }),
     orca.commands.register("boop.switchRecommended", async () => {
       await refreshPanel(getAccountRead(true));
@@ -1334,7 +1396,7 @@ export default async function activate(
   void refreshAll(
     true,
     isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd),
-    false,
+    undefined,
     initialRead,
   ).catch((error) => orca.log(String(error)));
 }

@@ -6,6 +6,25 @@ import { defaultView, groups } from "../src/shared/protocol";
 import { defaults } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
 
+test("excluded accounts always form the last collapsed group without duplicating Swimming Now", () => {
+  const accounts = [
+    account(),
+    account({ accountId: "parked", excludedFromAutoBoop: true }),
+    account({ accountId: "current", excludedFromAutoBoop: true, isActiveInOrca: true }),
+  ];
+  for (const groupBy of groups) {
+    const result = explore(accounts, { ...defaultView, groupBy }, defaults, now);
+    assert.equal(result.matched, 2);
+    assert.equal(result.active?.accountId, "current");
+    assert.deepEqual(
+      result.groups.at(-1)?.accounts.map((entry) => entry.accountId),
+      ["parked"],
+    );
+    assert.equal(result.groups.at(-1)?.label, "Excluded");
+    assert.equal(result.groups.at(-1)?.defaultCollapsed, true);
+  }
+});
+
 test("filters compose while hero ignores search and status", () => {
   const accounts = [
     account({ accountId: "a", isActiveInOrca: true, availableModels: ["m"] }),

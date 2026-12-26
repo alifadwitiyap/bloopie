@@ -2,13 +2,20 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import {
   computeProviderHeroes,
+  countQueuedRolloverAccounts,
   findCrossedResets,
+  getBoopAllConfirmation,
   nextClockDelayMs,
   STALE_FETCH_MS,
   sanitizeView,
   scheduleAdaptiveClock,
   shouldRefreshForStale,
 } from "../src/panel/app";
+import { formatRolloverQueuedHint } from "../src/panel/components/AccountRow";
+import {
+  formatStrategicPreview,
+  validateManualGapInput,
+} from "../src/panel/components/SettingsDrawer";
 import { isExpired } from "../src/panel/format";
 import { accountKey, defaultView, type ViewState } from "../src/shared/protocol";
 import { defaults } from "../src/shared/settings";
@@ -344,4 +351,115 @@ test("adaptive clock picks nearest future reset/cooldown, caps at 60s, and pause
   secondCancel?.();
   assert.deepEqual(cleared, [id]);
   assert.equal(timers.has(secondId), true);
+});
+
+test("countQueuedRolloverAccounts counts only active rollover queues across providers and respects legacy stagger", () => {
+  const settings = {
+    ...defaults,
+    providerStrategies: {
+      codex: { mode: "rollover" as const },
+      claude: { mode: "instant" as const },
+    },
+    staggeredBoopMinutes: 30,
+  };
+  const accounts = [
+    account({ provider: "codex", accountId: "cx-queued", rolloverQueuedUntil: now + 90_000 }),
+    account({ provider: "codex", accountId: "cx-past", rolloverQueuedUntil: now }),
+    account({ provider: "codex", accountId: "cx-ready" }),
+    account({ provider: "claude", accountId: "cl-ignored", rolloverQueuedUntil: now + 90_000 }),
+    account({ provider: "antigravity", accountId: "ag-legacy", rolloverQueuedUntil: now + 60_000 }),
+  ];
+
+  assert.equal(countQueuedRolloverAccounts(accounts, settings, now), 2);
+  assert.equal(nextClockDelayMs([accounts[4]], now), 60_000);
+  assert.equal(nextClockDelayMs([account({ rolloverQueuedUntil: now + 8_500 })], now), 8_500);
+});
+
+test("Boop All confirmation shows the global idle count when a rollover account is queued", () => {
+  const settings = { ...defaults, providerStrategies: { codex: { mode: "rollover" as const } } };
+  const idle = { fiveHourResetsAt: null, fiveHourUsedPercent: 0, fiveHourRemainingPercent: 100 };
+  const accounts = [
+    account({ ...idle, provider: "codex", accountId: "queued", rolloverQueuedUntil: now + 60_000 }),
+    account({ ...idle, provider: "codex", accountId: "ready" }),
+    account({ ...idle, provider: "claude", accountId: "other-provider" }),
+  ];
+
+  const { totalIdleCount } = computeProviderHeroes(accounts, settings, now);
+  const queuedCount = countQueuedRolloverAccounts(accounts, settings, now);
+  assert.equal(totalIdleCount, 3);
+  assert.equal(queuedCount, 1);
+  assert.equal(
+    getBoopAllConfirmation(totalIdleCount, queuedCount),
+    "Rollover aktif. Dari 3 akun idle, hanya akun yang memenuhi syarat yang akan di-boop sekarang.",
+  );
+  assert.equal(getBoopAllConfirmation(totalIdleCount, 0), null);
+});
+
+test("formatRolloverQueuedHint formats live countdowns and omits expired timestamps", () => {
+  assert.equal(formatRolloverQueuedHint(undefined, now), null);
+  assert.equal(formatRolloverQueuedHint(Number.NaN, now), null);
+  assert.equal(formatRolloverQueuedHint(now, now), null);
+  assert.equal(formatRolloverQueuedHint(now - 5_000, now), null);
+  assert.equal(formatRolloverQueuedHint(now + 10_000, now), "Queued · ~1m");
+  assert.equal(formatRolloverQueuedHint(now + 61_000, now), "Queued · ~2m");
+  assert.equal(formatRolloverQueuedHint(now + 100 * 60_000, now), "Queued · ~100m");
+});
+
+test("validateManualGapInput accepts empty Auto or integers 1..180 and rejects invalid input", () => {
+  assert.deepEqual(validateManualGapInput(""), { ok: true });
+  assert.deepEqual(validateManualGapInput("   "), { ok: true });
+  assert.deepEqual(validateManualGapInput("1"), { ok: true, value: 1 });
+  assert.deepEqual(validateManualGapInput("180"), { ok: true, value: 180 });
+  assert.equal(validateManualGapInput("0").ok, false);
+  assert.equal(validateManualGapInput("181").ok, false);
+  assert.equal(validateManualGapInput("-5").ok, false);
+  assert.equal(validateManualGapInput("12.5").ok, false);
+  assert.equal(validateManualGapInput("abc").ok, false);
+});
+
+test("formatStrategicPreview computes Auto-Space, manual override, and runnable Personal counts", () => {
+  const accounts = [
+    account({ provider: "codex", accountId: "p1", fiveHourResetsAt: at(120) }),
+    account({ provider: "codex", accountId: "p2", fiveHourResetsAt: at(220) }),
+    account({
+      provider: "codex",
+      accountId: "p3",
+      fiveHourUsedPercent: 0,
+      fiveHourRemainingPercent: 100,
+      fiveHourResetsAt: null,
+    }),
+    account({ provider: "codex", accountId: "shared", isShared: true }),
+    account({ provider: "codex", accountId: "excluded", excludedFromAutoBoop: true }),
+  ];
+
+  assert.equal(formatStrategicPreview("codex", accounts, defaults, now).mode, "instant");
+
+  const rolloverAuto = formatStrategicPreview(
+    "codex",
+    accounts,
+    { ...defaults, providerStrategies: { codex: { mode: "rollover" } } },
+    now,
+  );
+  assert.equal(rolloverAuto.eligibleCount, 3);
+  assert.equal(rolloverAuto.gapMinutes, 100);
+  assert.equal(rolloverAuto.label, "Auto · ~100m gap (3 accounts)");
+
+  const rolloverManual = formatStrategicPreview(
+    "codex",
+    accounts,
+    { ...defaults, providerStrategies: { codex: { mode: "rollover", manualGapMinutes: 45 } } },
+    now,
+  );
+  assert.equal(rolloverManual.gapMinutes, 45);
+  assert.equal(rolloverManual.label, "Manual · 45m gap (3 accounts)");
+
+  const singlePersonal = formatStrategicPreview(
+    "codex",
+    [accounts[0], accounts[3], accounts[4]],
+    { ...defaults, providerStrategies: { codex: { mode: "rollover" } } },
+    now,
+  );
+  assert.equal(singlePersonal.eligibleCount, 1);
+  assert.equal(singlePersonal.gapMinutes, 0);
+  assert.equal(singlePersonal.label, "Needs 2+ Personal accounts");
 });

@@ -1,5 +1,8 @@
 import manifest from "../../orca-plugin.json" with { type: "json" };
 
+export type BloopStrategyMode = "instant" | "rollover";
+export type ProviderStrategy = { mode: BloopStrategyMode; manualGapMinutes?: number };
+
 export const defaults = {
   autoBoopEnabled: true,
   pollIntervalMinutes: 10,
@@ -11,6 +14,7 @@ export const defaults = {
   sharedMinRemainingPercent: 15,
   weeklyPaceGuardThresholdPercent: 20,
   staggeredBoopMinutes: 0,
+  providerStrategies: {} as Record<string, ProviderStrategy>,
   recommendationQuotaThresholdPercent: 5,
   urgentResetMinutes: 45,
   urgentMinRemainingPercent: 15,
@@ -34,7 +38,36 @@ export function parseSettings(input: Record<string, unknown>): Settings {
     if (!Object.hasOwn(input, key)) continue;
     const value = input[key];
     const invalid = new Error(`Invalid setting: ${key}`);
-    if (key === "providerModels" || key === "providerCustomArgs") {
+    if (key === "providerStrategies") {
+      const map = typeof value === "string" ? JSON.parse(value) : value;
+      if (!map || typeof map !== "object" || Array.isArray(map)) throw invalid;
+      const strategies: Settings["providerStrategies"] = {};
+      for (const [id, item] of Object.entries(map)) {
+        if (
+          !/^[a-z][a-z0-9-]*$/.test(id) ||
+          !item ||
+          typeof item !== "object" ||
+          Array.isArray(item) ||
+          !("mode" in item) ||
+          (item.mode !== "instant" && item.mode !== "rollover")
+        )
+          throw invalid;
+        const manualGapMinutes = "manualGapMinutes" in item ? item.manualGapMinutes : undefined;
+        if (
+          manualGapMinutes !== undefined &&
+          (typeof manualGapMinutes !== "number" ||
+            !Number.isInteger(manualGapMinutes) ||
+            manualGapMinutes < 1 ||
+            manualGapMinutes > 180)
+        )
+          throw invalid;
+        strategies[id] = {
+          mode: item.mode,
+          ...(manualGapMinutes === undefined ? {} : { manualGapMinutes }),
+        };
+      }
+      settings.providerStrategies = strategies;
+    } else if (key === "providerModels" || key === "providerCustomArgs") {
       const map = typeof value === "string" ? JSON.parse(value) : value;
       if (!map || typeof map !== "object" || Array.isArray(map)) throw invalid;
       for (const [id, item] of Object.entries(map)) {

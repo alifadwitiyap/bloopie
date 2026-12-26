@@ -110,7 +110,11 @@ var readAccount = fields({
   excludedFromAutoBoop: bool,
   customNote: optional(text),
   needsCheck: optional(bool),
-  cooldownUntil: optional(finite)
+  cooldownUntil: optional(finite),
+  rolloverEligible: optional(bool),
+  rolloverLastBoopAt: optional(finite),
+  rolloverCycleBlocked: optional(bool),
+  rolloverQueuedUntil: optional(finite)
 });
 var readView = fields({
   providers: strings,
@@ -310,6 +314,96 @@ function isWithinActiveHours(now, start, end) {
   return current >= startMin || current <= endMin;
 }
 
+// src/core/rollover.ts
+var MINUTE_MS = 6e4;
+var WINDOW_MS = 300 * MINUTE_MS;
+function upcomingResetMs(resetsAt, now) {
+  const reset = parseMs(resetsAt);
+  return reset !== null && reset > now ? reset - now : null;
+}
+function computeWeeklyPressure(account, now) {
+  const remaining = account.weeklyRemainingPercent;
+  const reset = upcomingResetMs(account.weeklyResetsAt, now);
+  if (remaining === null || !Number.isFinite(remaining) || remaining <= 0 || reset === null)
+    return null;
+  return remaining / Math.max(0.25, reset / 36e5);
+}
+function compareWeeklyPressure(a, b, now) {
+  const pressureA = computeWeeklyPressure(a, now) ?? 0;
+  const pressureB = computeWeeklyPressure(b, now) ?? 0;
+  const resetA = upcomingResetMs(a.weeklyResetsAt, now) ?? Infinity;
+  const resetB = upcomingResetMs(b.weeklyResetsAt, now) ?? Infinity;
+  return pressureB - pressureA || resetA - resetB || (b.weeklyRemainingPercent ?? -1) - (a.weeklyRemainingPercent ?? -1);
+}
+function resolveProviderStrategy(provider, settings) {
+  if (Object.hasOwn(settings.providerStrategies, provider))
+    return settings.providerStrategies[provider];
+  return settings.staggeredBoopMinutes > 0 ? { mode: "rollover", manualGapMinutes: settings.staggeredBoopMinutes } : { mode: "instant" };
+}
+function computeRolloverPlan(provider, accounts, settings, ledger, now) {
+  const strategy = resolveProviderStrategy(provider, settings);
+  const plan = {
+    mode: strategy.mode,
+    gapMinutes: 0,
+    eligibleCount: 0,
+    entries: /* @__PURE__ */ new Map()
+  };
+  const occupiedStarts = [];
+  const idle = [];
+  for (const account of accounts) {
+    if (account.provider !== provider || account.isShared || account.excludedFromAutoBoop || account.rolloverEligible === false)
+      continue;
+    const key = accountKey(account);
+    if (!isReadableQuota(account)) continue;
+    const record2 = ledger[key];
+    const lastBoopAt = record2?.lastBoopAt ?? account.rolloverLastBoopAt;
+    const recent = lastBoopAt !== void 0 && lastBoopAt <= now && now - lastBoopAt < WINDOW_MS;
+    if (!isUnstarted(account, now)) {
+      plan.eligibleCount++;
+      const reset = upcomingResetMs(account.fiveHourResetsAt, now);
+      if (reset !== null) occupiedStarts.push(now + reset - WINDOW_MS);
+      else if (recent) occupiedStarts.push(lastBoopAt);
+      continue;
+    }
+    const guard = shouldBoop(account, settings, now, {
+      supportsIsolatedProfile: true,
+      providerActive: false,
+      record: record2
+    });
+    const anchored = recent && !account.needsCheck && !record2?.needsCheck;
+    if (anchored) occupiedStarts.push(lastBoopAt);
+    const cycleBlocked = guard.reason === "already_booped_cycle" || guard.reason === "needs_check" || guard.eligible && account.rolloverCycleBlocked;
+    if (guard.eligible && !cycleBlocked) {
+      idle.push(account);
+      plan.eligibleCount++;
+    } else if (guard.reason === "cooldown" || anchored && cycleBlocked) {
+      plan.eligibleCount++;
+    }
+  }
+  if (strategy.mode !== "rollover" || plan.eligibleCount <= 1) return plan;
+  plan.gapMinutes = strategy.manualGapMinutes ?? Math.max(1, Math.min(180, Math.floor(300 / plan.eligibleCount)));
+  const gapMs = plan.gapMinutes * MINUTE_MS;
+  occupiedStarts.sort((a, b) => a - b);
+  idle.sort(
+    (a, b) => compareWeeklyPressure(a, b, now) || accountKey(a).localeCompare(accountKey(b))
+  );
+  let cursor = now;
+  for (const account of idle) {
+    for (const start of occupiedStarts) {
+      if (Math.abs(cursor - start) < gapMs) cursor = start + gapMs;
+    }
+    const key = accountKey(account);
+    plan.entries.set(key, {
+      key,
+      status: cursor === now ? "ready" : "queued",
+      nextBoopAt: cursor,
+      gapMinutes: plan.gapMinutes
+    });
+    cursor += gapMs;
+  }
+  return plan;
+}
+
 // src/core/priority.ts
 var LOW_QUOTA_PERCENT = 20;
 var TIER_ORDER = {
@@ -348,10 +442,6 @@ function hasExpiredReset(account, now) {
   const fiveHourReset = parseMs(account.fiveHourResetsAt);
   const weeklyReset = parseMs(account.weeklyResetsAt);
   return fiveHourReset !== null && fiveHourReset <= now || weeklyReset !== null && weeklyReset <= now;
-}
-function upcomingResetMs(resetsAt, now) {
-  const reset = parseMs(resetsAt);
-  return reset !== null && reset > now ? reset - now : null;
 }
 function rankAccount(account, settings, now) {
   const fiveHourRemainingPercent = finiteOrNull(account.fiveHourRemainingPercent);
@@ -413,6 +503,11 @@ function cmpDescNullLast(a, b) {
   if (b === null) return -1;
   return b - a;
 }
+function normalActiveScore(account, fiveHourResetsIn, now) {
+  const weeklyPressure = Math.min(1, (computeWeeklyPressure(account, now) ?? 0) / 4);
+  const fiveHourUrgency = fiveHourResetsIn === null ? 0 : Math.max(0, 1 - fiveHourResetsIn / (300 * 6e4));
+  return 0.6 * weeklyPressure + 0.4 * fiveHourUrgency;
+}
 function compareRanked(a, b, now) {
   const aStale = a.staleReset === true || hasExpiredReset(a, now);
   const bStale = b.staleReset === true || hasExpiredReset(b, now);
@@ -421,19 +516,17 @@ function compareRanked(a, b, now) {
   if (tierDiff !== 0) return tierDiff;
   const a5hIn = upcomingResetMs(a.fiveHourResetsAt, now);
   const b5hIn = upcomingResetMs(b.fiveHourResetsAt, now);
-  const aWkIn = upcomingResetMs(a.weeklyResetsAt, now);
-  const bWkIn = upcomingResetMs(b.weeklyResetsAt, now);
   let diff = 0;
   switch (a.tier) {
     case "1A":
       diff = cmpAscNullLast(a5hIn, b5hIn) || cmpDescNullLast(a.effectiveRemainingPercent, b.effectiveRemainingPercent) || (a.isShared === b.isShared ? 0 : a.isShared ? -1 : 1);
       break;
     case "1B":
-      diff = cmpAscNullLast(aWkIn, bWkIn) || cmpDescNullLast(a.weeklyRemainingPercent, b.weeklyRemainingPercent);
+      diff = compareWeeklyPressure(a, b, now);
       break;
     case "2":
     case "3A":
-      diff = cmpAscNullLast(a5hIn, b5hIn) || cmpDescNullLast(a.effectiveRemainingPercent, b.effectiveRemainingPercent);
+      diff = (a.tier === "3A" ? normalActiveScore(b, b5hIn, now) - normalActiveScore(a, a5hIn, now) : 0) || cmpAscNullLast(a5hIn, b5hIn) || cmpDescNullLast(a.effectiveRemainingPercent, b.effectiveRemainingPercent);
       break;
     case "3B":
       diff = cmpDescNullLast(a.weeklyRemainingPercent, b.weeklyRemainingPercent) || cmpAscNullLast(a5hIn, b5hIn);
@@ -514,7 +607,7 @@ function expiringReset(account, now) {
 }
 function classifyBucket(account, settings, now) {
   const { fiveHourRemainingPercent, weeklyRemainingPercent, effectiveRemainingPercent } = account;
-  if (account.readError || account.status !== "active" || account.staleReset || hasExpiredReset(account, now) || fiveHourRemainingPercent === 0 || weeklyRemainingPercent === 0) {
+  if (account.excludedFromAutoBoop || account.readError || account.status !== "active" || account.staleReset || hasExpiredReset(account, now) || fiveHourRemainingPercent === 0 || weeklyRemainingPercent === 0) {
     return "ineligible";
   }
   if (account.isShared && weeklyRemainingPercent !== null && weeklyRemainingPercent < SHARED_WEEKLY_LAST_RESORT_PERCENT) {
@@ -677,17 +770,18 @@ function explore(accounts, view, settings, now) {
     }
     return matchesSearch(account, searchNeedle);
   });
-  const sorted = [...filtered].sort(cmp);
+  const sorted = filtered.sort(cmp).filter((account) => !account.excludedFromAutoBoop);
+  const excluded = filtered.filter((account) => account.excludedFromAutoBoop);
+  const result = (groups3) => {
+    if (excluded.length > 0)
+      groups3.push({ label: "Excluded", accounts: excluded, defaultCollapsed: true });
+    return { groups: groups3, matched: filtered.length, best, active };
+  };
   if (sorted.length === 0) {
-    return { groups: [], matched: 0, best, active };
+    return result([]);
   }
   if (view.groupBy === "none") {
-    return {
-      groups: [{ label: "All", accounts: sorted }],
-      matched: sorted.length,
-      best,
-      active
-    };
+    return result([{ label: "All", accounts: sorted }]);
   }
   if (view.groupBy === "provider") {
     const map2 = /* @__PURE__ */ new Map();
@@ -697,7 +791,7 @@ function explore(accounts, view, settings, now) {
       map2.set(account.provider, list);
     }
     const groups3 = [...map2.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([label, items]) => ({ label, accounts: items }));
-    return { groups: groups3, matched: sorted.length, best, active };
+    return result(groups3);
   }
   if (view.groupBy === "tier") {
     const map2 = /* @__PURE__ */ new Map();
@@ -706,7 +800,7 @@ function explore(accounts, view, settings, now) {
       list.push(account);
       map2.set(account.tier, list);
     }
-    return { groups: sortGroupsByTier(map2, cmp), matched: sorted.length, best, active };
+    return result(sortGroupsByTier(map2, cmp));
   }
   if (view.groupBy === "ownership") {
     const shared = sorted.filter((account) => account.isShared);
@@ -714,7 +808,7 @@ function explore(accounts, view, settings, now) {
     const groups3 = [];
     if (shared.length > 0) groups3.push({ label: "Shared", accounts: shared });
     if (personal.length > 0) groups3.push({ label: "Personal", accounts: personal });
-    return { groups: groups3, matched: sorted.length, best, active };
+    return result(groups3);
   }
   const map = /* @__PURE__ */ new Map();
   const addToGroup = (label, item) => {
@@ -737,7 +831,7 @@ function explore(accounts, view, settings, now) {
     }
   }
   const groups2 = [...map.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([label, items]) => ({ label, accounts: items.sort(cmp) }));
-  return { groups: groups2, matched: sorted.length, best, active };
+  return result(groups2);
 }
 
 // src/core/os-scheduler.ts
@@ -935,7 +1029,7 @@ var orca_plugin_default = {
         title: "Staggered boop minutes",
         type: "integer",
         default: 0,
-        description: "Space automatic boops for Personal accounts within each provider. Zero disables staggering.",
+        description: "Legacy Rollover gap in minutes for providers without an explicit strategy. Zero disables the fallback.",
         minimum: 0,
         maximum: 180
       },
@@ -1017,6 +1111,13 @@ var orca_plugin_default = {
         description: "Minimal prompt sent to start a 5h window"
       },
       {
+        key: "providerStrategies",
+        title: "Provider Bloop strategies",
+        type: "string",
+        default: "{}",
+        description: "Map of provider ID to Instant or Rollover mode and an optional manual gap (1\u2013180 minutes)"
+      },
+      {
         key: "providerModels",
         title: "Provider models",
         type: "string",
@@ -1055,6 +1156,7 @@ var defaults = {
   sharedMinRemainingPercent: 15,
   weeklyPaceGuardThresholdPercent: 20,
   staggeredBoopMinutes: 0,
+  providerStrategies: {},
   recommendationQuotaThresholdPercent: 5,
   urgentResetMinutes: 45,
   urgentMinRemainingPercent: 15,
@@ -1076,7 +1178,23 @@ function parseSettings(input) {
     if (!Object.hasOwn(input, key)) continue;
     const value = input[key];
     const invalid = new Error(`Invalid setting: ${key}`);
-    if (key === "providerModels" || key === "providerCustomArgs") {
+    if (key === "providerStrategies") {
+      const map = typeof value === "string" ? JSON.parse(value) : value;
+      if (!map || typeof map !== "object" || Array.isArray(map)) throw invalid;
+      const strategies = {};
+      for (const [id, item] of Object.entries(map)) {
+        if (!/^[a-z][a-z0-9-]*$/.test(id) || !item || typeof item !== "object" || Array.isArray(item) || !("mode" in item) || item.mode !== "instant" && item.mode !== "rollover")
+          throw invalid;
+        const manualGapMinutes = "manualGapMinutes" in item ? item.manualGapMinutes : void 0;
+        if (manualGapMinutes !== void 0 && (typeof manualGapMinutes !== "number" || !Number.isInteger(manualGapMinutes) || manualGapMinutes < 1 || manualGapMinutes > 180))
+          throw invalid;
+        strategies[id] = {
+          mode: item.mode,
+          ...manualGapMinutes === void 0 ? {} : { manualGapMinutes }
+        };
+      }
+      settings.providerStrategies = strategies;
+    } else if (key === "providerModels" || key === "providerCustomArgs") {
       const map = typeof value === "string" ? JSON.parse(value) : value;
       if (!map || typeof map !== "object" || Array.isArray(map)) throw invalid;
       for (const [id, item] of Object.entries(map)) {
@@ -2032,231 +2150,6 @@ async function runQuotaProbePool(candidates, options) {
   await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
 }
 
-// src/core/scheduler.ts
-function shouldStaggerBoop(account, accounts, ledger, now, staggeredBoopMinutes) {
-  if (account.isShared || staggeredBoopMinutes <= 0) return false;
-  const cutoff = now - staggeredBoopMinutes * 6e4;
-  return accounts.some((other) => {
-    if (other.provider !== account.provider || other.isShared || other.accountId === account.accountId)
-      return false;
-    const record2 = ledger[accountKey(other)];
-    return !!record2 && record2.lastBoopAt > cutoff;
-  });
-}
-var MAX_TIMEOUT_MS = 2147483647;
-var KEEP_WARM_INTERVAL_MS = 7.5 * 6e4;
-var KEEP_WARM_POLL_GAP_MS = 6e4;
-function computeNextTargets(accounts, settings, now) {
-  const bufferMs = settings.postResetBufferMinutes * 6e4;
-  const targets = [];
-  for (const account of accounts) {
-    if (account.excludedFromAutoBoop || account.readError) continue;
-    const candidates = [];
-    const fiveMs = parseMs(account.fiveHourResetsAt);
-    if (fiveMs !== null && fiveMs > now && fiveMs - now < IDLE_RESET_THRESHOLD_MS && account.fiveHourResetsAt) {
-      candidates.push({ iso: account.fiveHourResetsAt, fireAt: fiveMs + bufferMs });
-    }
-    const weeklyMs = parseMs(account.weeklyResetsAt);
-    if (weeklyMs !== null && weeklyMs > now && account.weeklyResetsAt && account.weeklyRemainingPercent !== null && account.weeklyRemainingPercent <= settings.autoBoopMinWeeklyPercent) {
-      candidates.push({ iso: account.weeklyResetsAt, fireAt: weeklyMs + bufferMs });
-    }
-    if (candidates.length === 0) continue;
-    candidates.sort((a, b) => a.fireAt - b.fireAt);
-    const earliest = candidates[0];
-    targets.push({ key: accountKey(account), targetIso: earliest.iso, fireAt: earliest.fireAt });
-  }
-  return targets.sort((a, b) => a.fireAt - b.fireAt);
-}
-var DynamicScheduler = class {
-  now;
-  setTimeoutFn;
-  clearTimeoutFn;
-  setIntervalFn;
-  clearIntervalFn;
-  onDue;
-  onPoll;
-  onKeepWarm;
-  isKeepWarmBusy;
-  settings;
-  accounts = [];
-  timers = /* @__PURE__ */ new Map();
-  pending = /* @__PURE__ */ new Map();
-  pollHandle = null;
-  nextPollAt = Infinity;
-  keepWarmHandle = null;
-  keepWarmRunning = false;
-  retries = /* @__PURE__ */ new Map();
-  armedSignature = "";
-  lastCheckAt;
-  stopped = false;
-  constructor(settings, deps, initialLastCheckAt) {
-    this.settings = settings;
-    this.now = deps.now ?? (() => Date.now());
-    this.setTimeoutFn = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
-    this.clearTimeoutFn = deps.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
-    this.setIntervalFn = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
-    this.clearIntervalFn = deps.clearIntervalFn ?? ((handle) => clearInterval(handle));
-    this.onDue = deps.onDue;
-    this.onPoll = deps.onPoll;
-    this.onKeepWarm = deps.onKeepWarm;
-    this.isKeepWarmBusy = deps.isKeepWarmBusy;
-    this.lastCheckAt = initialLastCheckAt ?? this.now();
-  }
-  update(settings, accounts) {
-    const changePoll = this.pollHandle === null || settings.pollIntervalMinutes !== this.settings.pollIntervalMinutes;
-    this.settings = settings;
-    this.accounts = accounts;
-    if (this.stopped) return;
-    if (changePoll) this.armPoll();
-    if (this.onKeepWarm && this.keepWarmHandle === null) {
-      this.keepWarmHandle = this.setIntervalFn(() => void this.keepWarm(), KEEP_WARM_INTERVAL_MS);
-    }
-    this.armTargets();
-  }
-  awaitingVerification(key) {
-    const target = this.pending.get(key);
-    const now = this.now();
-    return this.retries.has(key) || !!target && target.fireAt > now && Date.parse(target.targetIso) <= now;
-  }
-  markChecked(at = this.now()) {
-    this.lastCheckAt = at;
-  }
-  async onWakeEvent() {
-    if (this.stopped) return false;
-    const now = this.now();
-    const pollMs = this.settings.pollIntervalMinutes * 6e4;
-    if (now - this.lastCheckAt < pollMs) return false;
-    this.lastCheckAt = now;
-    await this.onPoll({
-      reason: "wake",
-      inActiveHours: isWithinActiveHours(
-        now,
-        this.settings.activeHoursStart,
-        this.settings.activeHoursEnd
-      )
-    });
-    return true;
-  }
-  stop() {
-    this.stopped = true;
-    this.clearTargets();
-    if (this.pollHandle !== null) {
-      this.clearIntervalFn(this.pollHandle);
-      this.pollHandle = null;
-    }
-    if (this.keepWarmHandle !== null) {
-      this.clearIntervalFn(this.keepWarmHandle);
-      this.keepWarmHandle = null;
-    }
-  }
-  armPoll() {
-    if (this.pollHandle !== null) {
-      this.clearIntervalFn(this.pollHandle);
-      this.pollHandle = null;
-    }
-    const pollMs = this.settings.pollIntervalMinutes * 6e4;
-    this.nextPollAt = this.now() + pollMs;
-    this.pollHandle = this.setIntervalFn(() => {
-      if (this.stopped) return;
-      const now = this.now();
-      this.nextPollAt = now + pollMs;
-      this.lastCheckAt = now;
-      void this.onPoll({
-        reason: "poll",
-        inActiveHours: isWithinActiveHours(
-          now,
-          this.settings.activeHoursStart,
-          this.settings.activeHoursEnd
-        )
-      });
-    }, pollMs);
-  }
-  async keepWarm() {
-    const now = this.now();
-    if (this.stopped || !this.onKeepWarm || this.keepWarmRunning || !isWithinActiveHours(now, this.settings.activeHoursStart, this.settings.activeHoursEnd) || this.nextPollAt - now <= KEEP_WARM_POLL_GAP_MS || now - this.lastCheckAt <= KEEP_WARM_POLL_GAP_MS || this.isKeepWarmBusy?.())
-      return;
-    this.keepWarmRunning = true;
-    try {
-      await this.onKeepWarm();
-    } catch {
-    } finally {
-      this.keepWarmRunning = false;
-    }
-  }
-  clearTargets() {
-    for (const handle of this.timers.values()) {
-      this.clearTimeoutFn(handle);
-    }
-    this.timers.clear();
-    this.armedSignature = "";
-  }
-  armTargets() {
-    if (!this.settings.autoBoopEnabled) {
-      this.clearTargets();
-      this.retries.clear();
-      this.pending.clear();
-      return;
-    }
-    const targets = computeNextTargets(this.accounts, this.settings, this.now());
-    const now = this.now();
-    for (const [key, target] of this.pending) {
-      if (Date.parse(target.targetIso) > now || target.fireAt <= now) this.pending.delete(key);
-    }
-    for (const target of targets)
-      if (!this.pending.has(target.key)) this.pending.set(target.key, target);
-    const signature = [...this.pending.values(), ...this.retries.values()].sort((a, b) => a.key.localeCompare(b.key)).map((target) => `${target.key}|${target.targetIso}|${target.fireAt}`).join(";");
-    const nowForVerification = this.now();
-    const needsVerificationRearm = [...this.pending.values()].some(
-      (target) => Date.parse(target.targetIso) <= nowForVerification && target.fireAt > nowForVerification
-    );
-    if (!needsVerificationRearm && signature === this.armedSignature && this.timers.size === this.pending.size + this.retries.size)
-      return;
-    this.clearTargets();
-    this.armedSignature = signature;
-    for (const target of this.pending.values())
-      if (!this.retries.has(target.key)) this.scheduleTarget(target, false);
-    for (const retry of this.retries.values()) this.scheduleTarget(retry, true);
-  }
-  scheduleTarget(target, isRetry) {
-    const existing = this.timers.get(target.key);
-    if (existing !== void 0) this.clearTimeoutFn(existing);
-    const delay2 = Math.max(0, target.fireAt - this.now());
-    if (delay2 > MAX_TIMEOUT_MS) {
-      const handle2 = this.setTimeoutFn(() => {
-        if (!this.stopped) this.scheduleTarget(target, isRetry);
-      }, MAX_TIMEOUT_MS);
-      this.timers.set(target.key, handle2);
-      return;
-    }
-    const handle = this.setTimeoutFn(() => {
-      this.timers.delete(target.key);
-      this.pending.delete(target.key);
-      if (this.stopped) return;
-      void this.fireTarget(target, isRetry);
-    }, delay2);
-    this.timers.set(target.key, handle);
-  }
-  async fireTarget(target, isRetry) {
-    const now = this.now();
-    this.lastCheckAt = now;
-    const inActiveHours = isWithinActiveHours(
-      now,
-      this.settings.activeHoursStart,
-      this.settings.activeHoursEnd
-    );
-    if (isRetry) this.retries.delete(target.key);
-    const outcome = await this.onDue(target, { isRetry, inActiveHours });
-    if (this.stopped) return;
-    if (outcome === "retry" && !isRetry) {
-      const retryDelayMs = 2 * 6e4;
-      const retry = { ...target, fireAt: this.now() + retryDelayMs };
-      this.retries.set(target.key, retry);
-      this.scheduleTarget(retry, true);
-      return;
-    }
-  }
-};
-
 // src/providers/orca-cli.ts
 import { execFile as execFile2 } from "node:child_process";
 import { constants, realpathSync, statSync } from "node:fs";
@@ -3135,6 +3028,14 @@ function resolveBoopModel(account, settings, onFallback) {
   }
   return configured;
 }
+function rolloverQuotaAccounts(accounts, settings, now) {
+  return accounts.flatMap((account) => {
+    const projected = boopQuota(account, settings);
+    if (projected.profileDir || !isUnstarted(projected, now)) return [projected];
+    if (resolveProviderStrategy(projected.provider, settings).mode === "rollover") return [];
+    return [{ ...projected, rolloverEligible: false }];
+  });
+}
 async function evaluateAndBoopAccount(target, deps) {
   const { adapter, accounts, settings, state, stateDir, log, force = false } = deps;
   const key = accountKey(target);
@@ -3165,9 +3066,22 @@ async function evaluateAndBoopAccount(target, deps) {
   }
   if (deps.automatic && !isWithinActiveHours(now, settings.activeHoursStart, settings.activeHoursEnd))
     return "skipped";
-  if (!force && shouldStaggerBoop(target, accounts, state.ledger, now, settings.staggeredBoopMinutes)) {
-    log(`Skipped ${key}: staggered`, "info");
-    return "skipped";
+  if (!force && !deps.bypassRollover && !target.isShared && resolveProviderStrategy(target.provider, settings).mode === "rollover") {
+    const entry = computeRolloverPlan(
+      target.provider,
+      rolloverQuotaAccounts(accounts, settings, now),
+      settings,
+      state.ledger,
+      now
+    ).entries.get(key);
+    if (entry?.status === "queued") {
+      log(
+        `Skipped ${key}: rollover queued (${Math.ceil((entry.nextBoopAt - now) / 6e4)}m)`,
+        "info"
+      );
+      deps.onRolloverQueued?.();
+      return "skipped";
+    }
   }
   if (deps.dryRun) {
     process.stdout.write(`[dry-run] would boop ${key}
@@ -3194,6 +3108,237 @@ async function evaluateAndBoopAccount(target, deps) {
   }
   return result.status;
 }
+
+// src/core/scheduler.ts
+var MAX_TIMEOUT_MS = 2147483647;
+var KEEP_WARM_INTERVAL_MS = 7.5 * 6e4;
+var KEEP_WARM_POLL_GAP_MS = 6e4;
+function computeNextTargets(accounts, settings, now, ledger = {}) {
+  const bufferMs = settings.postResetBufferMinutes * 6e4;
+  const targets = /* @__PURE__ */ new Map();
+  for (const account of accounts) {
+    if (account.excludedFromAutoBoop || account.readError) continue;
+    const candidates = [];
+    const fiveMs = parseMs(account.fiveHourResetsAt);
+    if (fiveMs !== null && fiveMs > now && fiveMs - now < IDLE_RESET_THRESHOLD_MS && account.fiveHourResetsAt) {
+      candidates.push({ iso: account.fiveHourResetsAt, fireAt: fiveMs + bufferMs });
+    }
+    const weeklyMs = parseMs(account.weeklyResetsAt);
+    if (weeklyMs !== null && weeklyMs > now && account.weeklyResetsAt && account.weeklyRemainingPercent !== null && account.weeklyRemainingPercent <= settings.autoBoopMinWeeklyPercent) {
+      candidates.push({ iso: account.weeklyResetsAt, fireAt: weeklyMs + bufferMs });
+    }
+    if (candidates.length === 0) continue;
+    candidates.sort((a, b) => a.fireAt - b.fireAt);
+    const earliest = candidates[0];
+    const key = accountKey(account);
+    targets.set(key, { key, targetIso: earliest.iso, fireAt: earliest.fireAt });
+  }
+  for (const provider of new Set(accounts.map((account) => account.provider))) {
+    const plan = computeRolloverPlan(provider, accounts, settings, ledger, now);
+    for (const entry of plan.entries.values()) {
+      if (entry.status !== "queued" || (targets.get(entry.key)?.fireAt ?? Infinity) <= entry.nextBoopAt)
+        continue;
+      targets.set(entry.key, {
+        key: entry.key,
+        targetIso: new Date(entry.nextBoopAt).toISOString(),
+        fireAt: entry.nextBoopAt
+      });
+    }
+  }
+  return [...targets.values()].sort((a, b) => a.fireAt - b.fireAt);
+}
+var DynamicScheduler = class {
+  now;
+  setTimeoutFn;
+  clearTimeoutFn;
+  setIntervalFn;
+  clearIntervalFn;
+  onDue;
+  onPoll;
+  onKeepWarm;
+  isKeepWarmBusy;
+  settings;
+  accounts = [];
+  ledger = {};
+  timers = /* @__PURE__ */ new Map();
+  pending = /* @__PURE__ */ new Map();
+  pollHandle = null;
+  nextPollAt = Infinity;
+  keepWarmHandle = null;
+  keepWarmRunning = false;
+  retries = /* @__PURE__ */ new Map();
+  armedSignature = "";
+  lastCheckAt;
+  stopped = false;
+  constructor(settings, deps, initialLastCheckAt) {
+    this.settings = settings;
+    this.now = deps.now ?? (() => Date.now());
+    this.setTimeoutFn = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? ((handle) => clearTimeout(handle));
+    this.setIntervalFn = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
+    this.clearIntervalFn = deps.clearIntervalFn ?? ((handle) => clearInterval(handle));
+    this.onDue = deps.onDue;
+    this.onPoll = deps.onPoll;
+    this.onKeepWarm = deps.onKeepWarm;
+    this.isKeepWarmBusy = deps.isKeepWarmBusy;
+    this.lastCheckAt = initialLastCheckAt ?? this.now();
+  }
+  update(settings, accounts, ledger = {}) {
+    const changePoll = this.pollHandle === null || settings.pollIntervalMinutes !== this.settings.pollIntervalMinutes;
+    this.settings = settings;
+    this.accounts = accounts;
+    this.ledger = ledger;
+    if (this.stopped) return;
+    if (changePoll) this.armPoll();
+    if (this.onKeepWarm && this.keepWarmHandle === null) {
+      this.keepWarmHandle = this.setIntervalFn(() => void this.keepWarm(), KEEP_WARM_INTERVAL_MS);
+    }
+    this.armTargets();
+  }
+  awaitingVerification(key) {
+    const target = this.pending.get(key);
+    const now = this.now();
+    return this.retries.has(key) || !!target && target.fireAt > now && Date.parse(target.targetIso) <= now;
+  }
+  markChecked(at = this.now()) {
+    this.lastCheckAt = at;
+  }
+  async onWakeEvent() {
+    if (this.stopped) return false;
+    const now = this.now();
+    const pollMs = this.settings.pollIntervalMinutes * 6e4;
+    if (now - this.lastCheckAt < pollMs) return false;
+    this.lastCheckAt = now;
+    await this.onPoll({
+      reason: "wake",
+      inActiveHours: isWithinActiveHours(
+        now,
+        this.settings.activeHoursStart,
+        this.settings.activeHoursEnd
+      )
+    });
+    return true;
+  }
+  stop() {
+    this.stopped = true;
+    this.clearTargets();
+    if (this.pollHandle !== null) {
+      this.clearIntervalFn(this.pollHandle);
+      this.pollHandle = null;
+    }
+    if (this.keepWarmHandle !== null) {
+      this.clearIntervalFn(this.keepWarmHandle);
+      this.keepWarmHandle = null;
+    }
+  }
+  armPoll() {
+    if (this.pollHandle !== null) {
+      this.clearIntervalFn(this.pollHandle);
+      this.pollHandle = null;
+    }
+    const pollMs = this.settings.pollIntervalMinutes * 6e4;
+    this.nextPollAt = this.now() + pollMs;
+    this.pollHandle = this.setIntervalFn(() => {
+      if (this.stopped) return;
+      const now = this.now();
+      this.nextPollAt = now + pollMs;
+      this.lastCheckAt = now;
+      void this.onPoll({
+        reason: "poll",
+        inActiveHours: isWithinActiveHours(
+          now,
+          this.settings.activeHoursStart,
+          this.settings.activeHoursEnd
+        )
+      });
+    }, pollMs);
+  }
+  async keepWarm() {
+    const now = this.now();
+    if (this.stopped || !this.onKeepWarm || this.keepWarmRunning || !isWithinActiveHours(now, this.settings.activeHoursStart, this.settings.activeHoursEnd) || this.nextPollAt - now <= KEEP_WARM_POLL_GAP_MS || now - this.lastCheckAt <= KEEP_WARM_POLL_GAP_MS || this.isKeepWarmBusy?.())
+      return;
+    this.keepWarmRunning = true;
+    try {
+      await this.onKeepWarm();
+    } catch {
+    } finally {
+      this.keepWarmRunning = false;
+    }
+  }
+  clearTargets() {
+    for (const handle of this.timers.values()) {
+      this.clearTimeoutFn(handle);
+    }
+    this.timers.clear();
+    this.armedSignature = "";
+  }
+  armTargets() {
+    if (!this.settings.autoBoopEnabled) {
+      this.clearTargets();
+      this.retries.clear();
+      this.pending.clear();
+      return;
+    }
+    const now = this.now();
+    const targets = computeNextTargets(this.accounts, this.settings, now, this.ledger);
+    for (const [key, target] of this.pending) {
+      if (target.fireAt <= now && this.timers.has(key)) continue;
+      if (Date.parse(target.targetIso) > now || target.fireAt <= now) this.pending.delete(key);
+    }
+    for (const target of targets)
+      if (!this.pending.has(target.key)) this.pending.set(target.key, target);
+    const signature = [...this.pending.values(), ...this.retries.values()].sort((a, b) => a.key.localeCompare(b.key)).map((target) => `${target.key}|${target.targetIso}|${target.fireAt}`).join(";");
+    const nowForVerification = this.now();
+    const needsVerificationRearm = [...this.pending.values()].some(
+      (target) => Date.parse(target.targetIso) <= nowForVerification && target.fireAt > nowForVerification
+    );
+    if (!needsVerificationRearm && signature === this.armedSignature && this.timers.size === this.pending.size + this.retries.size)
+      return;
+    this.clearTargets();
+    this.armedSignature = signature;
+    for (const target of this.pending.values())
+      if (!this.retries.has(target.key)) this.scheduleTarget(target, false);
+    for (const retry of this.retries.values()) this.scheduleTarget(retry, true);
+  }
+  scheduleTarget(target, isRetry) {
+    const existing = this.timers.get(target.key);
+    if (existing !== void 0) this.clearTimeoutFn(existing);
+    const delay2 = Math.max(0, target.fireAt - this.now());
+    if (delay2 > MAX_TIMEOUT_MS) {
+      const handle2 = this.setTimeoutFn(() => {
+        if (!this.stopped) this.scheduleTarget(target, isRetry);
+      }, MAX_TIMEOUT_MS);
+      this.timers.set(target.key, handle2);
+      return;
+    }
+    const handle = this.setTimeoutFn(() => {
+      this.timers.delete(target.key);
+      this.pending.delete(target.key);
+      if (this.stopped) return;
+      void this.fireTarget(target, isRetry);
+    }, delay2);
+    this.timers.set(target.key, handle);
+  }
+  async fireTarget(target, isRetry) {
+    const now = this.now();
+    this.lastCheckAt = now;
+    const inActiveHours = isWithinActiveHours(
+      now,
+      this.settings.activeHoursStart,
+      this.settings.activeHoursEnd
+    );
+    if (isRetry) this.retries.delete(target.key);
+    const outcome = await this.onDue(target, { isRetry, inActiveHours });
+    if (this.stopped) return;
+    if (outcome === "retry" && !isRetry) {
+      const retryDelayMs = 2 * 6e4;
+      const retry = { ...target, fireAt: this.now() + retryDelayMs };
+      this.retries.set(target.key, retry);
+      this.scheduleTarget(retry, true);
+      return;
+    }
+  }
+};
 
 // src/providers/antigravity.ts
 var ALLOWED_QUOTA_KEYS = /* @__PURE__ */ new Set(["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"]);
@@ -3859,7 +4004,7 @@ function resolveCliBoopPath() {
   return path7.join(here, "cli-boop.mjs");
 }
 function toHostSettingValue(key, value) {
-  if (key === "providerModels" || key === "providerCustomArgs") {
+  if (key === "providerModels" || key === "providerCustomArgs" || key === "providerStrategies") {
     return JSON.stringify(value);
   }
   return value;
@@ -4035,12 +4180,40 @@ async function activate(orca, detectActive = detectProviderActive) {
   }
   function panelState() {
     const quotaDeadline = quotaBatch ? void 0 : dueQuotaAccounts()[0]?.at;
+    const now = Date.now();
+    const projected = rolloverQuotaAccounts(accounts, settings, now);
+    const projectedByKey = new Map(projected.map((account) => [accountKey(account), account]));
+    const liveKeys = new Set(accounts.map(accountKey));
+    const rollover = new Map(
+      [...new Set(projected.map((account) => account.provider))].map((provider) => [
+        provider,
+        computeRolloverPlan(provider, projected, settings, persisted.ledger, now)
+      ])
+    );
     const state = {
       accounts: displayAccounts.map(
-        ({ profileDir: _profileDir, workspaceAccountId: _workspaceAccountId, ...a }) => ({
-          ...a,
-          availableModels: models[a.provider]?.length ? models[a.provider] : a.availableModels
-        })
+        ({
+          profileDir: _profileDir,
+          workspaceAccountId: _workspaceAccountId,
+          rolloverQueuedUntil: _cachedQueue,
+          ...a
+        }) => {
+          const key = accountKey(a);
+          const quota = projectedByKey.get(key);
+          const record2 = persisted.ledger[key];
+          const plan = rollover.get(a.provider);
+          const entry = plan?.entries.get(key);
+          return {
+            ...a,
+            availableModels: models[a.provider]?.length ? models[a.provider] : a.availableModels,
+            ...liveKeys.has(key) || a.readError ? { rolloverEligible: !!quota && quota.rolloverEligible !== false } : {},
+            ...quota && record2 ? {
+              rolloverLastBoopAt: record2.lastBoopAt,
+              rolloverCycleBlocked: record2.recoveryAttemptedAt === record2.lastBoopAt || record2.lastCycleKey === deriveCycleKey(quota, now) && !isRecoveryPending(record2)
+            } : {},
+            ...entry?.status === "queued" ? { rolloverQueuedUntil: entry.nextBoopAt } : {}
+          };
+        }
       ),
       accountLoadError,
       refreshError,
@@ -4539,7 +4712,7 @@ async function activate(orca, detectActive = detectProviderActive) {
       }
     }
   }
-  async function boopAccountLocked(target, force, automatic = false) {
+  async function boopAccountLocked(target, force, automatic = false, bypassRollover = false, onRolloverQueued) {
     const adapter = adapterMap.get(target.provider);
     if (!adapter || !await adapter.isInstalled()) return "skipped";
     await refreshModels(adapter, true);
@@ -4560,6 +4733,8 @@ async function activate(orca, detectActive = detectProviderActive) {
         state: persisted,
         stateDir,
         force,
+        bypassRollover,
+        onRolloverQueued,
         log: logEvent,
         automatic,
         providerActive: adapter.supportsIsolatedProfile() && latest.profileDir ? await detectActive(latest.provider) : void 0
@@ -4578,27 +4753,35 @@ async function activate(orca, detectActive = detectProviderActive) {
       transactions--;
     });
   }
-  function refreshAll(automatic, inHours, manualBatch = false, initialRead2) {
+  function refreshAll(automatic, inHours, manualBatch, initialRead2) {
     return transaction(async () => {
       await fetchAllLocked(initialRead2);
       if (disposed) return panelState();
       if (manualBatch || automatic && settings.autoBoopEnabled && inHours) {
-        let booped = 0, failed = 0;
+        const batchSize = accounts.length;
+        let booped = 0, failed = 0, queued = 0;
         for (const account of accounts) {
           if (!manualBatch && scheduler.awaitingVerification(accountKey(account))) continue;
           if (!manualBatch && (!settings.autoBoopEnabled || !isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd)))
             break;
-          const result = await boopAccountLocked(account, false, !manualBatch);
+          const result = await boopAccountLocked(
+            account,
+            false,
+            !manualBatch,
+            manualBatch?.bypassRollover,
+            () => queued++
+          );
           if (result === "booped") booped++;
           if (result === "failed") failed++;
         }
         if (booped || failed) await fetchAllLocked(getAccountRead(true));
         if (manualBatch || booped || failed) {
-          const summary = `Boop batch: ${booped} booped, ${accounts.length - booped - failed} skipped, ${failed} failed`;
+          const summary = `Boop batch: ${booped} booped, ${batchSize - booped - failed - queued} skipped, ${failed} failed${queued ? `, ${queued} queued by Rollover` : ""}`;
           const level = failed ? "error" : "info";
           logEvent(summary, level);
           await notify("Bloopie", summary, level);
         }
+        manualBatch?.reportQueued?.(queued);
       }
       if (!manualBatch) await runAutoSwitchLocked();
       await persist();
@@ -4610,7 +4793,7 @@ async function activate(orca, detectActive = detectProviderActive) {
       await fetchAllLocked();
       const target = accounts.find((a) => accountKey(a) === key);
       if (!target) throw new Error(`Account not found: ${key}`);
-      const status = await boopAccountLocked(target, force);
+      const status = await boopAccountLocked(target, force, false, true);
       const reason = persisted.activity.at(-1)?.message;
       if (status !== "skipped") await fetchAllLocked(getAccountRead(true));
       await persist();
@@ -4713,7 +4896,8 @@ async function activate(orca, detectActive = detectProviderActive) {
   function updateSchedule() {
     scheduler.update(
       settings,
-      accounts.map((a) => boopQuota(a, settings))
+      rolloverQuotaAccounts(accounts, settings, Date.now()),
+      persisted.ledger
     );
   }
   function schedule(enabled, wake = false) {
@@ -4767,7 +4951,10 @@ async function activate(orca, detectActive = detectProviderActive) {
           });
           return panelState();
         case "boopAll":
-          return panelOperation("boopAll", () => refreshAll(false, true, true));
+          return panelOperation(
+            "boopAll",
+            () => refreshAll(false, true, { bypassRollover: action.bypassRollover === true })
+          );
         case "boop":
           return panelOperation(
             `boop:${action.key}`,
@@ -4824,8 +5011,14 @@ async function activate(orca, detectActive = detectProviderActive) {
       }
     }),
     orca.commands.register("boop.boopAll", async () => {
-      await refreshAll(false, true, true);
-      return "Bloopie: finished booping eligible idle accounts";
+      let queued = 0;
+      await refreshAll(false, true, {
+        bypassRollover: false,
+        reportQueued: (count) => {
+          queued = count;
+        }
+      });
+      return `Bloopie: finished booping eligible idle accounts${queued ? `, ${queued} queued by Rollover` : ""}`;
     }),
     orca.commands.register("boop.switchRecommended", async () => {
       await refreshPanel(getAccountRead(true));
@@ -4874,7 +5067,7 @@ async function activate(orca, detectActive = detectProviderActive) {
   void refreshAll(
     true,
     isWithinActiveHours(Date.now(), settings.activeHoursStart, settings.activeHoursEnd),
-    false,
+    void 0,
     initialRead
   ).catch((error) => orca.log(String(error)));
 }

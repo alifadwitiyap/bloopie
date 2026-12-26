@@ -2,8 +2,14 @@ import type { AccountQuotaSnapshot, ProviderAdapter } from "../providers/types";
 import { type Account, accountKey } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
 import { boopQuota } from "./explore";
-import { isWithinActiveHours, reconcileNeedsCheck, recordBoopAttempt, shouldBoop } from "./guard";
-import { shouldStaggerBoop } from "./scheduler";
+import {
+  isUnstarted,
+  isWithinActiveHours,
+  reconcileNeedsCheck,
+  recordBoopAttempt,
+  shouldBoop,
+} from "./guard";
+import { computeRolloverPlan, resolveProviderStrategy } from "./rollover";
 import { type PersistedState, saveDiskState } from "./state";
 import { detectProviderActive } from "./switcher";
 
@@ -59,10 +65,25 @@ type RunnerDeps = {
   stateDir: string;
   log: (message: string, level: "info" | "warning" | "error") => void;
   force?: boolean;
+  bypassRollover?: boolean;
+  onRolloverQueued?: () => void;
   dryRun?: boolean;
   automatic?: boolean;
   providerActive?: boolean | null;
 };
+
+export function rolloverQuotaAccounts(
+  accounts: readonly Account[],
+  settings: Settings,
+  now: number,
+): Account[] {
+  return accounts.flatMap((account) => {
+    const projected = boopQuota(account, settings);
+    if (projected.profileDir || !isUnstarted(projected, now)) return [projected];
+    if (resolveProviderStrategy(projected.provider, settings).mode === "rollover") return [];
+    return [{ ...projected, rolloverEligible: false }];
+  });
+}
 
 export async function evaluateAndBoopAccount(
   target: Account,
@@ -107,10 +128,25 @@ export async function evaluateAndBoopAccount(
     return "skipped";
   if (
     !force &&
-    shouldStaggerBoop(target, accounts, state.ledger, now, settings.staggeredBoopMinutes)
+    !deps.bypassRollover &&
+    !target.isShared &&
+    resolveProviderStrategy(target.provider, settings).mode === "rollover"
   ) {
-    log(`Skipped ${key}: staggered`, "info");
-    return "skipped";
+    const entry = computeRolloverPlan(
+      target.provider,
+      rolloverQuotaAccounts(accounts, settings, now),
+      settings,
+      state.ledger,
+      now,
+    ).entries.get(key);
+    if (entry?.status === "queued") {
+      log(
+        `Skipped ${key}: rollover queued (${Math.ceil((entry.nextBoopAt - now) / 60_000)}m)`,
+        "info",
+      );
+      deps.onRolloverQueued?.();
+      return "skipped";
+    }
   }
   if (deps.dryRun) {
     process.stdout.write(`[dry-run] would boop ${key}\n`);

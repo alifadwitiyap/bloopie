@@ -1,8 +1,9 @@
 import { AlertTriangle, CalendarClock, Check, Info, Trash, X } from "lucide-preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { computeRolloverPlan, resolveProviderStrategy } from "../../core/rollover";
 import type { Account } from "../../shared/protocol";
-import { parseSettings, type Settings } from "../../shared/settings";
+import { type BloopStrategyMode, parseSettings, type Settings } from "../../shared/settings";
 import { providerDisplayName } from "../format";
 
 interface SettingsDrawerProps {
@@ -13,9 +14,59 @@ interface SettingsDrawerProps {
   osScheduled: boolean;
   busyAction: string | null;
   doneAction: string | null;
+  focusSection?: "strategic" | null;
   onClose: () => void;
   onSaveSettings: (patch: Partial<Settings>) => Promise<void>;
   onSchedule: (enabled: boolean, wake?: boolean) => Promise<void>;
+}
+
+export function validateManualGapInput(
+  raw: string,
+): { ok: true; value?: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true };
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, error: "Enter a whole number between 1 and 180." };
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (value < 1 || value > 180) {
+    return { ok: false, error: "Manual gap must be between 1 and 180 minutes." };
+  }
+  return { ok: true, value };
+}
+
+export function formatStrategicPreview(
+  provider: string,
+  accounts: Account[],
+  settings: Settings,
+  now: number,
+): { mode: BloopStrategyMode; gapMinutes: number; eligibleCount: number; label: string } {
+  const strategy = resolveProviderStrategy(provider, settings);
+  const plan = computeRolloverPlan(provider, accounts, settings, {}, now);
+  if (plan.mode !== "rollover") {
+    return {
+      mode: "instant",
+      gapMinutes: 0,
+      eligibleCount: plan.eligibleCount,
+      label: "Boops idle Personal accounts immediately.",
+    };
+  }
+  if (plan.eligibleCount <= 1) {
+    return {
+      mode: "rollover",
+      gapMinutes: 0,
+      eligibleCount: plan.eligibleCount,
+      label: "Needs 2+ Personal accounts",
+    };
+  }
+  const prefix = strategy.manualGapMinutes !== undefined ? "Manual" : "Auto";
+  const tilde = strategy.manualGapMinutes !== undefined ? "" : "~";
+  return {
+    mode: "rollover",
+    gapMinutes: plan.gapMinutes,
+    eligibleCount: plan.eligibleCount,
+    label: `${prefix} · ${tilde}${plan.gapMinutes}m gap (${plan.eligibleCount} accounts)`,
+  };
 }
 
 const PROVIDER_ID_RE = /^[a-z][a-z0-9-]*$/;
@@ -120,6 +171,7 @@ export function SettingsDrawer({
   osScheduled,
   busyAction,
   doneAction,
+  focusSection = null,
   onClose,
   onSaveSettings,
   onSchedule,
@@ -128,25 +180,47 @@ export function SettingsDrawer({
   const [argsText, setArgsText] = useState<Record<string, string>>(() =>
     toArgsRecord(settings.providerCustomArgs),
   );
+  const [manualGapText, setManualGapText] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const [id, strategy] of Object.entries(settings.providerStrategies)) {
+      if (strategy.manualGapMinutes !== undefined) {
+        initial[id] = String(strategy.manualGapMinutes);
+      }
+    }
+    return initial;
+  });
   const [wakeToRun, setWakeToRun] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const dialog = useRef<HTMLDialogElement>(null);
+  const strategicSectionRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const node = dialog.current;
     node?.showModal();
+    if (focusSection === "strategic") {
+      strategicSectionRef.current?.scrollIntoView({ block: "start" });
+      strategicSectionRef.current?.focus({ preventScroll: true });
+    }
     return () => node?.close();
-  }, []);
+  }, [focusSection]);
   const providers = useMemo(() => {
     const set = new Set<string>(["antigravity", "claude", "codex"]);
     for (const acc of accounts) set.add(acc.provider);
     for (const id of Object.keys(modelsMap)) set.add(id);
     for (const id of Object.keys(draft.providerModels)) set.add(id);
+    for (const id of Object.keys(draft.providerStrategies)) set.add(id);
     for (const id of Object.keys(draft.providerCustomArgs)) set.add(id);
     for (const id of Object.keys(argsText)) set.add(id);
 
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [accounts, modelsMap, draft.providerModels, draft.providerCustomArgs, argsText]);
+  }, [
+    accounts,
+    modelsMap,
+    draft.providerModels,
+    draft.providerStrategies,
+    draft.providerCustomArgs,
+    argsText,
+  ]);
 
   const isSaving = busyAction === "settings";
   const justSaved = doneAction === "settings";
@@ -173,15 +247,88 @@ export function SettingsDrawer({
     });
   };
 
+  const setProviderStrategyMode = (provider: string, mode: BloopStrategyMode) => {
+    const existing = resolveProviderStrategy(provider, draft);
+    setDraft((prev) => {
+      const nextStrategies = { ...prev.providerStrategies };
+      if (mode === "instant") {
+        nextStrategies[provider] = { mode: "instant" };
+      } else {
+        const rawGap = manualGapText[provider] ?? "";
+        const parsed = validateManualGapInput(rawGap);
+        const manualGapMinutes = parsed.ok
+          ? (parsed.value ??
+            (existing.manualGapMinutes !== undefined ? existing.manualGapMinutes : undefined))
+          : undefined;
+        nextStrategies[provider] =
+          manualGapMinutes === undefined
+            ? { mode: "rollover" }
+            : { mode: "rollover", manualGapMinutes };
+      }
+      return { ...prev, providerStrategies: nextStrategies };
+    });
+    if (
+      mode === "rollover" &&
+      manualGapText[provider] === undefined &&
+      existing.manualGapMinutes !== undefined
+    ) {
+      setManualGapText((prev) => ({ ...prev, [provider]: String(existing.manualGapMinutes) }));
+    }
+    setValidationError(null);
+  };
+
+  const setProviderManualGap = (provider: string, raw: string) => {
+    setManualGapText((prev) => ({ ...prev, [provider]: raw }));
+    const parsed = validateManualGapInput(raw);
+    setDraft((prev) => {
+      const nextStrategies = { ...prev.providerStrategies };
+      if (parsed.ok) {
+        nextStrategies[provider] =
+          parsed.value === undefined
+            ? { mode: "rollover" }
+            : { mode: "rollover", manualGapMinutes: parsed.value };
+      }
+      return { ...prev, providerStrategies: nextStrategies };
+    });
+    if (parsed.ok) setValidationError(null);
+  };
+
   const validateAndSave = async () => {
+    const nextProviderStrategies: Settings["providerStrategies"] = {};
+    for (const provider of providers) {
+      const hasExplicit = Object.hasOwn(draft.providerStrategies, provider);
+      const strategy = resolveProviderStrategy(provider, draft);
+      if (!hasExplicit && strategy.mode === "instant") continue;
+      if (strategy.mode === "instant") {
+        nextProviderStrategies[provider] = { mode: "instant" };
+        continue;
+      }
+      const rawGap =
+        manualGapText[provider] ??
+        (strategy.manualGapMinutes !== undefined ? String(strategy.manualGapMinutes) : "");
+      const parsedGap = validateManualGapInput(rawGap);
+      if (!parsedGap.ok) {
+        setValidationError(`${providerDisplayName(provider)}: ${parsedGap.error}`);
+        return;
+      }
+      nextProviderStrategies[provider] =
+        parsedGap.value === undefined
+          ? { mode: "rollover" }
+          : { mode: "rollover", manualGapMinutes: parsedGap.value };
+    }
+
+    const candidate: Settings = {
+      ...draft,
+      providerStrategies: nextProviderStrategies,
+    };
     try {
-      parseSettings(draft);
+      parseSettings(candidate);
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : "Check the settings");
       return;
     }
     const nextProviderModels: Record<string, string> = {};
-    for (const [id, model] of Object.entries(draft.providerModels)) {
+    for (const [id, model] of Object.entries(candidate.providerModels)) {
       const cleanId = id.trim().toLowerCase();
       const cleanModel = model.trim();
       if (!cleanModel || cleanModel === "auto-lightest") continue;
@@ -206,10 +353,11 @@ export function SettingsDrawer({
 
     setValidationError(null);
     await onSaveSettings({
-      ...draft,
-      boopPrompt: draft.boopPrompt.trim(),
+      ...candidate,
+      boopPrompt: candidate.boopPrompt.trim(),
       providerModels: nextProviderModels,
       providerCustomArgs: nextCustomArgs,
+      providerStrategies: nextProviderStrategies,
     });
   };
 
@@ -645,6 +793,119 @@ export function SettingsDrawer({
               class="size-4 shrink-0 accent-brand"
             />
           </label>
+        </section>
+
+        <section
+          ref={strategicSectionRef}
+          tabIndex={-1}
+          aria-labelledby="strategic-bloop-title"
+          class="space-y-3 rounded-[16px] border border-line bg-surface-card p-3.5 focus:outline-none"
+        >
+          <div>
+            <h3 id="strategic-bloop-title" class="text-[13px] font-semibold text-ink">
+              Strategic Bloop
+            </h3>
+            <p class="mt-0.5 text-[12px] text-ink-muted">
+              Choose Instant for parallel cycles or Rollover to space Personal accounts across the
+              5-hour window. Shared accounts always boop immediately.
+            </p>
+          </div>
+
+          <div class="divide-y divide-line/70">
+            {providers.map((provider, index) => {
+              const effective = resolveProviderStrategy(provider, draft);
+              const rawGap =
+                manualGapText[provider] ??
+                (effective.manualGapMinutes !== undefined
+                  ? String(effective.manualGapMinutes)
+                  : "");
+              const gapValidation =
+                effective.mode === "rollover"
+                  ? validateManualGapInput(rawGap)
+                  : { ok: true as const };
+              const preview = formatStrategicPreview(provider, accounts, draft, Date.now());
+              const gapInputId = `strategy-gap-${provider}`;
+              const gapErrorId = `strategy-gap-err-${provider}`;
+              return (
+                <div
+                  key={provider}
+                  class={`space-y-2 ${index > 0 ? "pt-3" : ""} ${index < providers.length - 1 ? "pb-3" : ""}`}
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="truncate text-[13px] font-semibold text-ink">
+                      {providerDisplayName(provider)}
+                    </span>
+                    <fieldset
+                      aria-label={`Strategic Bloop mode for ${providerDisplayName(provider)}`}
+                      class="m-0 inline-flex shrink-0 rounded-[10px] border border-line bg-surface p-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={effective.mode === "instant"}
+                        onClick={() => setProviderStrategyMode(provider, "instant")}
+                        class={`boop-press rounded-[8px] px-2.5 py-1 text-[11px] font-semibold ${
+                          effective.mode === "instant"
+                            ? "bg-brand-soft text-brand"
+                            : "text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        Instant
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={effective.mode === "rollover"}
+                        onClick={() => setProviderStrategyMode(provider, "rollover")}
+                        class={`boop-press rounded-[8px] px-2.5 py-1 text-[11px] font-semibold ${
+                          effective.mode === "rollover"
+                            ? "bg-brand-soft text-brand"
+                            : "text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        Rollover
+                      </button>
+                    </fieldset>
+                  </div>
+
+                  {effective.mode === "rollover" ? (
+                    <div class="space-y-1.5 rounded-[10px] bg-surface-muted/60 px-2.5 py-2">
+                      <p class="tabular-nums text-[12px] font-medium text-ink">{preview.label}</p>
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <label htmlFor={gapInputId} class="text-[11px] font-medium text-ink-muted">
+                          Manual gap override (min)
+                        </label>
+                        <input
+                          id={gapInputId}
+                          type="number"
+                          min={1}
+                          max={180}
+                          step={1}
+                          inputMode="numeric"
+                          placeholder="Auto"
+                          value={rawGap}
+                          aria-invalid={!gapValidation.ok}
+                          aria-describedby={!gapValidation.ok ? gapErrorId : undefined}
+                          onInput={(e) =>
+                            setProviderManualGap(
+                              provider,
+                              (e.currentTarget as HTMLInputElement).value,
+                            )
+                          }
+                          class={`tabular-nums w-[84px] rounded-[8px] border bg-surface px-2 py-1 text-[12px] text-ink placeholder:text-ink-muted/70 ${
+                            gapValidation.ok ? "border-line" : "border-danger"
+                          }`}
+                        />
+                      </div>
+                      {!gapValidation.ok ? (
+                        <p id={gapErrorId} class="text-[11px] text-danger">
+                          {gapValidation.error}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
         </section>
 
         <section class="space-y-3 rounded-[16px] border border-line bg-surface-card p-3.5">

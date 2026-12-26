@@ -1,6 +1,7 @@
 import { type Account, accountKey } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
 import { type CycleRecord, IDLE_RESET_THRESHOLD_MS, isWithinActiveHours, parseMs } from "./guard";
+import { computeRolloverPlan } from "./rollover";
 
 export function shouldStaggerBoop(
   account: Account,
@@ -55,9 +56,10 @@ export function computeNextTargets(
   accounts: Account[],
   settings: Settings,
   now: number,
+  ledger: Readonly<Record<string, CycleRecord>> = {},
 ): ResetTarget[] {
   const bufferMs = settings.postResetBufferMinutes * 60_000;
-  const targets: ResetTarget[] = [];
+  const targets = new Map<string, ResetTarget>();
 
   for (const account of accounts) {
     if (account.excludedFromAutoBoop || account.readError) continue;
@@ -88,10 +90,27 @@ export function computeNextTargets(
     if (candidates.length === 0) continue;
     candidates.sort((a, b) => a.fireAt - b.fireAt);
     const earliest = candidates[0];
-    targets.push({ key: accountKey(account), targetIso: earliest.iso, fireAt: earliest.fireAt });
+    const key = accountKey(account);
+    targets.set(key, { key, targetIso: earliest.iso, fireAt: earliest.fireAt });
   }
 
-  return targets.sort((a, b) => a.fireAt - b.fireAt);
+  for (const provider of new Set(accounts.map((account) => account.provider))) {
+    const plan = computeRolloverPlan(provider, accounts, settings, ledger, now);
+    for (const entry of plan.entries.values()) {
+      if (
+        entry.status !== "queued" ||
+        (targets.get(entry.key)?.fireAt ?? Infinity) <= entry.nextBoopAt
+      )
+        continue;
+      targets.set(entry.key, {
+        key: entry.key,
+        targetIso: new Date(entry.nextBoopAt).toISOString(),
+        fireAt: entry.nextBoopAt,
+      });
+    }
+  }
+
+  return [...targets.values()].sort((a, b) => a.fireAt - b.fireAt);
 }
 
 export class DynamicScheduler {
@@ -107,6 +126,7 @@ export class DynamicScheduler {
 
   private settings: Settings;
   private accounts: Account[] = [];
+  private ledger: Readonly<Record<string, CycleRecord>> = {};
   private timers = new Map<string, unknown>();
   private pending = new Map<string, ResetTarget>();
   private pollHandle: unknown = null;
@@ -134,12 +154,17 @@ export class DynamicScheduler {
     this.lastCheckAt = initialLastCheckAt ?? this.now();
   }
 
-  update(settings: Settings, accounts: Account[]): void {
+  update(
+    settings: Settings,
+    accounts: Account[],
+    ledger: Readonly<Record<string, CycleRecord>> = {},
+  ): void {
     const changePoll =
       this.pollHandle === null ||
       settings.pollIntervalMinutes !== this.settings.pollIntervalMinutes;
     this.settings = settings;
     this.accounts = accounts;
+    this.ledger = ledger;
     if (this.stopped) return;
     if (changePoll) this.armPoll();
     if (this.onKeepWarm && this.keepWarmHandle === null) {
@@ -252,10 +277,11 @@ export class DynamicScheduler {
       this.pending.clear();
       return;
     }
-    const targets = computeNextTargets(this.accounts, this.settings, this.now());
-    // A poll inside the post-reset buffer must not cancel the pending verification.
     const now = this.now();
+    const targets = computeNextTargets(this.accounts, this.settings, now, this.ledger);
+    // A poll inside the post-reset buffer must not cancel the pending verification.
     for (const [key, target] of this.pending) {
+      if (target.fireAt <= now && this.timers.has(key)) continue;
       if (Date.parse(target.targetIso) > now || target.fireAt <= now) this.pending.delete(key);
     }
     for (const target of targets)

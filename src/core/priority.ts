@@ -1,6 +1,9 @@
 import { type Account, accountKey, type Ranked, type Tier } from "../shared/protocol";
 import type { Settings } from "../shared/settings";
 import { isUnstarted, parseMs, WEEKLY_URGENT_MS } from "./guard";
+import { compareWeeklyPressure, computeWeeklyPressure, upcomingResetMs } from "./rollover";
+
+export { upcomingResetMs } from "./rollover";
 
 export const LOW_QUOTA_PERCENT = 20;
 
@@ -56,11 +59,6 @@ export function hasExpiredReset(
   return (
     (fiveHourReset !== null && fiveHourReset <= now) || (weeklyReset !== null && weeklyReset <= now)
   );
-}
-
-export function upcomingResetMs(resetsAt: Account["fiveHourResetsAt"], now: number): number | null {
-  const reset = parseMs(resetsAt);
-  return reset !== null && reset > now ? reset - now : null;
 }
 
 export function rankAccount(account: Account, settings: Settings, now: number): Ranked {
@@ -158,6 +156,13 @@ function cmpDescNullLast(a: number | null, b: number | null): number {
   return b - a;
 }
 
+function normalActiveScore(account: Ranked, fiveHourResetsIn: number | null, now: number): number {
+  const weeklyPressure = Math.min(1, (computeWeeklyPressure(account, now) ?? 0) / 4);
+  const fiveHourUrgency =
+    fiveHourResetsIn === null ? 0 : Math.max(0, 1 - fiveHourResetsIn / (300 * 60_000));
+  return 0.6 * weeklyPressure + 0.4 * fiveHourUrgency;
+}
+
 export function compareRanked(a: Ranked, b: Ranked, now: number): number {
   // A reset can expire between ranking a snapshot and sorting it for display.
   const aStale = a.staleReset === true || hasExpiredReset(a, now);
@@ -168,8 +173,6 @@ export function compareRanked(a: Ranked, b: Ranked, now: number): number {
 
   const a5hIn = upcomingResetMs(a.fiveHourResetsAt, now);
   const b5hIn = upcomingResetMs(b.fiveHourResetsAt, now);
-  const aWkIn = upcomingResetMs(a.weeklyResetsAt, now);
-  const bWkIn = upcomingResetMs(b.weeklyResetsAt, now);
 
   let diff = 0;
   switch (a.tier) {
@@ -180,13 +183,14 @@ export function compareRanked(a: Ranked, b: Ranked, now: number): number {
         (a.isShared === b.isShared ? 0 : a.isShared ? -1 : 1);
       break;
     case "1B":
-      diff =
-        cmpAscNullLast(aWkIn, bWkIn) ||
-        cmpDescNullLast(a.weeklyRemainingPercent, b.weeklyRemainingPercent);
+      diff = compareWeeklyPressure(a, b, now);
       break;
     case "2":
     case "3A":
       diff =
+        (a.tier === "3A"
+          ? normalActiveScore(b, b5hIn, now) - normalActiveScore(a, a5hIn, now)
+          : 0) ||
         cmpAscNullLast(a5hIn, b5hIn) ||
         cmpDescNullLast(a.effectiveRemainingPercent, b.effectiveRemainingPercent);
       break;

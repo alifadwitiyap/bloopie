@@ -109,7 +109,11 @@ var readAccount = fields({
   excludedFromAutoBoop: bool,
   customNote: optional(text),
   needsCheck: optional(bool),
-  cooldownUntil: optional(finite)
+  cooldownUntil: optional(finite),
+  rolloverEligible: optional(bool),
+  rolloverLastBoopAt: optional(finite),
+  rolloverCycleBlocked: optional(bool),
+  rolloverQueuedUntil: optional(finite)
 });
 var readView = fields({
   providers: strings,
@@ -273,6 +277,96 @@ function isWithinActiveHours(now, start, end) {
   return current >= startMin || current <= endMin;
 }
 
+// src/core/rollover.ts
+var MINUTE_MS = 6e4;
+var WINDOW_MS = 300 * MINUTE_MS;
+function upcomingResetMs(resetsAt, now) {
+  const reset = parseMs(resetsAt);
+  return reset !== null && reset > now ? reset - now : null;
+}
+function computeWeeklyPressure(account, now) {
+  const remaining = account.weeklyRemainingPercent;
+  const reset = upcomingResetMs(account.weeklyResetsAt, now);
+  if (remaining === null || !Number.isFinite(remaining) || remaining <= 0 || reset === null)
+    return null;
+  return remaining / Math.max(0.25, reset / 36e5);
+}
+function compareWeeklyPressure(a, b, now) {
+  const pressureA = computeWeeklyPressure(a, now) ?? 0;
+  const pressureB = computeWeeklyPressure(b, now) ?? 0;
+  const resetA = upcomingResetMs(a.weeklyResetsAt, now) ?? Infinity;
+  const resetB = upcomingResetMs(b.weeklyResetsAt, now) ?? Infinity;
+  return pressureB - pressureA || resetA - resetB || (b.weeklyRemainingPercent ?? -1) - (a.weeklyRemainingPercent ?? -1);
+}
+function resolveProviderStrategy(provider, settings) {
+  if (Object.hasOwn(settings.providerStrategies, provider))
+    return settings.providerStrategies[provider];
+  return settings.staggeredBoopMinutes > 0 ? { mode: "rollover", manualGapMinutes: settings.staggeredBoopMinutes } : { mode: "instant" };
+}
+function computeRolloverPlan(provider, accounts, settings, ledger, now) {
+  const strategy = resolveProviderStrategy(provider, settings);
+  const plan = {
+    mode: strategy.mode,
+    gapMinutes: 0,
+    eligibleCount: 0,
+    entries: /* @__PURE__ */ new Map()
+  };
+  const occupiedStarts = [];
+  const idle = [];
+  for (const account of accounts) {
+    if (account.provider !== provider || account.isShared || account.excludedFromAutoBoop || account.rolloverEligible === false)
+      continue;
+    const key = accountKey(account);
+    if (!isReadableQuota(account)) continue;
+    const record2 = ledger[key];
+    const lastBoopAt = record2?.lastBoopAt ?? account.rolloverLastBoopAt;
+    const recent = lastBoopAt !== void 0 && lastBoopAt <= now && now - lastBoopAt < WINDOW_MS;
+    if (!isUnstarted(account, now)) {
+      plan.eligibleCount++;
+      const reset = upcomingResetMs(account.fiveHourResetsAt, now);
+      if (reset !== null) occupiedStarts.push(now + reset - WINDOW_MS);
+      else if (recent) occupiedStarts.push(lastBoopAt);
+      continue;
+    }
+    const guard = shouldBoop(account, settings, now, {
+      supportsIsolatedProfile: true,
+      providerActive: false,
+      record: record2
+    });
+    const anchored = recent && !account.needsCheck && !record2?.needsCheck;
+    if (anchored) occupiedStarts.push(lastBoopAt);
+    const cycleBlocked = guard.reason === "already_booped_cycle" || guard.reason === "needs_check" || guard.eligible && account.rolloverCycleBlocked;
+    if (guard.eligible && !cycleBlocked) {
+      idle.push(account);
+      plan.eligibleCount++;
+    } else if (guard.reason === "cooldown" || anchored && cycleBlocked) {
+      plan.eligibleCount++;
+    }
+  }
+  if (strategy.mode !== "rollover" || plan.eligibleCount <= 1) return plan;
+  plan.gapMinutes = strategy.manualGapMinutes ?? Math.max(1, Math.min(180, Math.floor(300 / plan.eligibleCount)));
+  const gapMs = plan.gapMinutes * MINUTE_MS;
+  occupiedStarts.sort((a, b) => a - b);
+  idle.sort(
+    (a, b) => compareWeeklyPressure(a, b, now) || accountKey(a).localeCompare(accountKey(b))
+  );
+  let cursor = now;
+  for (const account of idle) {
+    for (const start of occupiedStarts) {
+      if (Math.abs(cursor - start) < gapMs) cursor = start + gapMs;
+    }
+    const key = accountKey(account);
+    plan.entries.set(key, {
+      key,
+      status: cursor === now ? "ready" : "queued",
+      nextBoopAt: cursor,
+      gapMinutes: plan.gapMinutes
+    });
+    cursor += gapMs;
+  }
+  return plan;
+}
+
 // src/core/priority.ts
 function finiteOrNull(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -320,19 +414,6 @@ function boopQuota(account, settings) {
     return { ...account, readError: "No quota reading for the configured model" };
   return account;
 }
-
-// src/core/scheduler.ts
-function shouldStaggerBoop(account, accounts, ledger, now, staggeredBoopMinutes) {
-  if (account.isShared || staggeredBoopMinutes <= 0) return false;
-  const cutoff = now - staggeredBoopMinutes * 6e4;
-  return accounts.some((other) => {
-    if (other.provider !== account.provider || other.isShared || other.accountId === account.accountId)
-      return false;
-    const record2 = ledger[accountKey(other)];
-    return !!record2 && record2.lastBoopAt > cutoff;
-  });
-}
-var KEEP_WARM_INTERVAL_MS = 7.5 * 6e4;
 
 // src/core/state.ts
 import { randomUUID } from "node:crypto";
@@ -517,7 +598,7 @@ var orca_plugin_default = {
         title: "Staggered boop minutes",
         type: "integer",
         default: 0,
-        description: "Space automatic boops for Personal accounts within each provider. Zero disables staggering.",
+        description: "Legacy Rollover gap in minutes for providers without an explicit strategy. Zero disables the fallback.",
         minimum: 0,
         maximum: 180
       },
@@ -599,6 +680,13 @@ var orca_plugin_default = {
         description: "Minimal prompt sent to start a 5h window"
       },
       {
+        key: "providerStrategies",
+        title: "Provider Bloop strategies",
+        type: "string",
+        default: "{}",
+        description: "Map of provider ID to Instant or Rollover mode and an optional manual gap (1\u2013180 minutes)"
+      },
+      {
         key: "providerModels",
         title: "Provider models",
         type: "string",
@@ -637,6 +725,7 @@ var defaults = {
   sharedMinRemainingPercent: 15,
   weeklyPaceGuardThresholdPercent: 20,
   staggeredBoopMinutes: 0,
+  providerStrategies: {},
   recommendationQuotaThresholdPercent: 5,
   urgentResetMinutes: 45,
   urgentMinRemainingPercent: 15,
@@ -658,7 +747,23 @@ function parseSettings(input) {
     if (!Object.hasOwn(input, key)) continue;
     const value = input[key];
     const invalid = new Error(`Invalid setting: ${key}`);
-    if (key === "providerModels" || key === "providerCustomArgs") {
+    if (key === "providerStrategies") {
+      const map = typeof value === "string" ? JSON.parse(value) : value;
+      if (!map || typeof map !== "object" || Array.isArray(map)) throw invalid;
+      const strategies = {};
+      for (const [id, item] of Object.entries(map)) {
+        if (!/^[a-z][a-z0-9-]*$/.test(id) || !item || typeof item !== "object" || Array.isArray(item) || !("mode" in item) || item.mode !== "instant" && item.mode !== "rollover")
+          throw invalid;
+        const manualGapMinutes = "manualGapMinutes" in item ? item.manualGapMinutes : void 0;
+        if (manualGapMinutes !== void 0 && (typeof manualGapMinutes !== "number" || !Number.isInteger(manualGapMinutes) || manualGapMinutes < 1 || manualGapMinutes > 180))
+          throw invalid;
+        strategies[id] = {
+          mode: item.mode,
+          ...manualGapMinutes === void 0 ? {} : { manualGapMinutes }
+        };
+      }
+      settings.providerStrategies = strategies;
+    } else if (key === "providerModels" || key === "providerCustomArgs") {
       const map = typeof value === "string" ? JSON.parse(value) : value;
       if (!map || typeof map !== "object" || Array.isArray(map)) throw invalid;
       for (const [id, item] of Object.entries(map)) {
@@ -2015,6 +2120,14 @@ function resolveBoopModel(account, settings, onFallback) {
   }
   return configured;
 }
+function rolloverQuotaAccounts(accounts, settings, now) {
+  return accounts.flatMap((account) => {
+    const projected = boopQuota(account, settings);
+    if (projected.profileDir || !isUnstarted(projected, now)) return [projected];
+    if (resolveProviderStrategy(projected.provider, settings).mode === "rollover") return [];
+    return [{ ...projected, rolloverEligible: false }];
+  });
+}
 async function evaluateAndBoopAccount(target, deps) {
   const { adapter, accounts, settings, state, stateDir, log, force = false } = deps;
   const key = accountKey(target);
@@ -2045,9 +2158,22 @@ async function evaluateAndBoopAccount(target, deps) {
   }
   if (deps.automatic && !isWithinActiveHours(now, settings.activeHoursStart, settings.activeHoursEnd))
     return "skipped";
-  if (!force && shouldStaggerBoop(target, accounts, state.ledger, now, settings.staggeredBoopMinutes)) {
-    log(`Skipped ${key}: staggered`, "info");
-    return "skipped";
+  if (!force && !deps.bypassRollover && !target.isShared && resolveProviderStrategy(target.provider, settings).mode === "rollover") {
+    const entry = computeRolloverPlan(
+      target.provider,
+      rolloverQuotaAccounts(accounts, settings, now),
+      settings,
+      state.ledger,
+      now
+    ).entries.get(key);
+    if (entry?.status === "queued") {
+      log(
+        `Skipped ${key}: rollover queued (${Math.ceil((entry.nextBoopAt - now) / 6e4)}m)`,
+        "info"
+      );
+      deps.onRolloverQueued?.();
+      return "skipped";
+    }
   }
   if (deps.dryRun) {
     process.stdout.write(`[dry-run] would boop ${key}

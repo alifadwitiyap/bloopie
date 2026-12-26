@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { compareRecommendationPriority, explore } from "../core/explore";
 import { parseMs } from "../core/guard";
 import { hasRecommendationQuota, rankAccounts } from "../core/priority";
+import { computeRolloverPlan, resolveProviderStrategy } from "../core/rollover";
 import {
   type Account,
   type AccountMeta,
@@ -140,6 +141,30 @@ export function computeProviderHeroes(
   return { heroes, ranks, totalIdleCount };
 }
 
+export function countQueuedRolloverAccounts(
+  accounts: Account[],
+  settings: Settings,
+  now: number,
+): number {
+  let count = 0;
+  for (const account of accounts) {
+    if (resolveProviderStrategy(account.provider, settings).mode !== "rollover") continue;
+    if (
+      typeof account.rolloverQueuedUntil === "number" &&
+      Number.isFinite(account.rolloverQueuedUntil) &&
+      account.rolloverQueuedUntil > now
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function getBoopAllConfirmation(totalIdleCount: number, queuedRolloverCount: number) {
+  if (totalIdleCount === 0 || queuedRolloverCount === 0) return null;
+  return `Rollover aktif. Dari ${totalIdleCount} akun idle, hanya akun yang memenuhi syarat yang akan di-boop sekarang.`;
+}
+
 export function nextClockDelayMs(accounts: Account[], now: number): number {
   let nearest = MAX_CLOCK_TIMEOUT_MS;
   for (const account of accounts) {
@@ -152,6 +177,10 @@ export function nextClockDelayMs(accounts: Account[], now: number): number {
       parseMs(account.quotaEstimate?.weekly?.resetsAt),
       typeof account.cooldownUntil === "number" && Number.isFinite(account.cooldownUntil)
         ? account.cooldownUntil
+        : null,
+      typeof account.rolloverQueuedUntil === "number" &&
+      Number.isFinite(account.rolloverQueuedUntil)
+        ? account.rolloverQueuedUntil
         : null,
     ];
     for (const target of candidates) {
@@ -406,6 +435,8 @@ export function App() {
   const [doneAction, setDoneAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocus, setSettingsFocus] = useState<"strategic" | null>(null);
+  const [confirmingBoopAll, setConfirmingBoopAll] = useState(false);
   const [refreshFailure, setRefreshFailure] = useState<string | null>(null);
   const [passiveRequested, setPassiveRequested] = useState(false);
   const [manualRequested, setManualRequested] = useState(false);
@@ -823,6 +854,32 @@ export function App() {
     [loading, effectiveProviderFilter, panelState.accounts, view, panelState.settings, now],
   );
 
+  const headerRolloverPlan = useMemo(
+    () =>
+      !loading && effectiveProviderFilter
+        ? computeRolloverPlan(
+            effectiveProviderFilter,
+            panelState.accounts,
+            panelState.settings,
+            {},
+            now,
+          )
+        : null,
+    [loading, effectiveProviderFilter, panelState.accounts, panelState.settings, now],
+  );
+
+  const queuedRolloverCount = useMemo(
+    () => countQueuedRolloverAccounts(panelState.accounts, panelState.settings, now),
+    [panelState.accounts, panelState.settings, now],
+  );
+  const boopAllConfirmation = getBoopAllConfirmation(totalIdleCount, queuedRolloverCount);
+
+  useEffect(() => {
+    if (confirmingBoopAll && !boopAllConfirmation) {
+      setConfirmingBoopAll(false);
+    }
+  }, [confirmingBoopAll, boopAllConfirmation]);
+
   const staleConfiguredModels = useMemo(() => {
     const stale: string[] = [];
     for (const [provider, model] of Object.entries(panelState.settings.providerModels)) {
@@ -849,8 +906,22 @@ export function App() {
     requestRefresh("manual");
   };
 
+  const openSettings = (focus: "strategic" | null = null) => {
+    setSettingsFocus(focus);
+    setSettingsOpen(true);
+  };
+
   const handleBoopAll = () => {
+    if (boopAllConfirmation) {
+      setConfirmingBoopAll(true);
+      return;
+    }
     void sendAction({ type: "boopAll" }, "boopAll");
+  };
+
+  const confirmForceBoopAll = () => {
+    setConfirmingBoopAll(false);
+    void sendAction({ type: "boopAll", bypassRollover: true }, "boopAll");
   };
 
   const handleBoop = (key: string, force?: boolean) => {
@@ -976,13 +1047,31 @@ export function App() {
               aria-label="Open settings"
               title="Settings & OS scheduler"
               disabled={!settingsReady}
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openSettings(null)}
               class="boop-press inline-flex h-[30px] w-[30px] items-center justify-center rounded-[10px] border border-line bg-surface text-ink-muted hover:text-ink"
             >
               <SettingsIcon size={14} aria-hidden="true" />
             </button>
           </div>
         </div>
+
+        {effectiveProviderFilter &&
+        headerRolloverPlan?.mode === "rollover" &&
+        headerRolloverPlan.gapMinutes > 0 ? (
+          <div class="mt-[6px] flex items-center">
+            <button
+              type="button"
+              disabled={!settingsReady}
+              onClick={() => openSettings("strategic")}
+              aria-label={`Open Strategic Bloop settings (Rollover ${headerRolloverPlan.gapMinutes}m)`}
+              title="Click to configure Strategic Bloop"
+              class="boop-press tabular-nums inline-flex items-center gap-[5px] rounded-full border border-line bg-surface-muted px-[8px] py-[2px] text-[11px] font-medium text-ink-muted hover:border-brand/40 hover:text-ink"
+            >
+              <span aria-hidden="true" class="h-[6px] w-[6px] rounded-full bg-brand" />
+              <span>Rollover · {headerRolloverPlan.gapMinutes}m</span>
+            </button>
+          </div>
+        ) : null}
 
         {panelState.accounts.length > 0 &&
         (ageLabel || isRefreshing || statePending || refreshError) ? (
@@ -1005,7 +1094,7 @@ export function App() {
         ) : null}
 
         {totalIdleCount > 0 || isBoopingAll || justBoopedAll ? (
-          <div class="mt-[10px]">
+          <div class="mt-[10px] space-y-[8px]">
             <button
               type="button"
               disabled={isBoopingAll || isRefreshing || !totalIdleCount}
@@ -1021,6 +1110,36 @@ export function App() {
                     : `Boop ${totalIdleCount} Sleepy 🫧`}
               </span>
             </button>
+
+            {confirmingBoopAll && boopAllConfirmation ? (
+              <div
+                role="alertdialog"
+                aria-label="Confirm force boop all"
+                aria-describedby="boop-all-confirmation"
+                class="space-y-[8px] rounded-[10px] border border-warn/40 bg-warn-soft px-[10px] py-[8px] text-[12px] text-warn"
+              >
+                <p id="boop-all-confirmation" class="font-medium leading-snug">
+                  {boopAllConfirmation}
+                </p>
+                <div class="flex items-center justify-end gap-[6px]">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingBoopAll(false)}
+                    class="boop-press min-h-[30px] rounded-[8px] border border-line bg-surface-card px-[10px] py-[4px] text-[12px] font-medium text-ink"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBoopingAll}
+                    onClick={confirmForceBoopAll}
+                    class="boop-press min-h-[30px] rounded-[8px] bg-warn px-[10px] py-[4px] text-[12px] font-semibold text-surface-card disabled:opacity-60"
+                  >
+                    Boop Semua
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </header>
@@ -1074,7 +1193,7 @@ export function App() {
             </div>
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openSettings(null)}
               disabled={!settingsReady}
               class="boop-press shrink-0 rounded-[8px] border border-warn/40 px-[8px] py-[3px] text-[12px] font-semibold text-warn"
             >
@@ -1160,12 +1279,31 @@ export function App() {
                     </div>
                   ) : view.groupBy === "none" ? (
                     <div class="space-y-[10px]">
-                      {exploration.groups.flatMap((group) =>
-                        group.accounts.map((account) => (
-                          <AccountRow
-                            key={accountKey(account)}
-                            account={account}
-                            rank={ranks.get(accountKey(account))}
+                      {exploration.groups
+                        .filter((group) => !group.defaultCollapsed)
+                        .flatMap((group) =>
+                          group.accounts.map((account) => (
+                            <AccountRow
+                              key={accountKey(account)}
+                              account={account}
+                              rank={ranks.get(accountKey(account))}
+                              now={now}
+                              busyAction={busyAction}
+                              doneAction={doneAction}
+                              refreshing={isRefreshing}
+                              onBoop={handleBoop}
+                              onSwitch={handleSwitch}
+                              onUpdateMeta={handleUpdateMeta}
+                            />
+                          )),
+                        )}
+                      {exploration.groups
+                        .filter((group) => group.defaultCollapsed)
+                        .map((group) => (
+                          <AccountGroup
+                            key={group.label}
+                            group={group}
+                            ranks={ranks}
                             now={now}
                             busyAction={busyAction}
                             doneAction={doneAction}
@@ -1174,8 +1312,7 @@ export function App() {
                             onSwitch={handleSwitch}
                             onUpdateMeta={handleUpdateMeta}
                           />
-                        )),
-                      )}
+                        ))}
                     </div>
                   ) : (
                     <div class="space-y-[12px]">
@@ -1217,7 +1354,11 @@ export function App() {
           osScheduled={panelState.osScheduled}
           busyAction={busyAction}
           doneAction={doneAction}
-          onClose={() => setSettingsOpen(false)}
+          focusSection={settingsFocus}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsFocus(null);
+          }}
           onSaveSettings={handleSaveSettings}
           onSchedule={handleSchedule}
         />

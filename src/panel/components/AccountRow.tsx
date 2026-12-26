@@ -24,6 +24,7 @@ import {
   accountDisplayName,
   barFillClass,
   describeAccountStatus,
+  formatClockTime,
   formatCountdown,
   formatPercent,
   formatRemainingMs,
@@ -32,6 +33,17 @@ import {
   providerDisplayName,
   tonePillClass,
 } from "../format";
+
+export function formatRolloverQueuedHint(
+  queuedUntil: number | undefined,
+  now: number,
+): string | null {
+  if (typeof queuedUntil !== "number" || !Number.isFinite(queuedUntil) || queuedUntil <= now) {
+    return null;
+  }
+  const mins = Math.max(1, Math.ceil((queuedUntil - now) / 60_000));
+  return `Queued · ~${mins}m`;
+}
 
 export interface AccountRowProps {
   account: Ranked;
@@ -343,6 +355,7 @@ export function AccountRow({
     (account.tier === "3B" ||
       (effectiveRemaining !== null && effectiveRemaining <= LOW_QUOTA_PERCENT));
   const showSeparateLowBadge = !refreshing && isLow && !statusBadge.label.includes("Running Dry");
+  const queuedHint = formatRolloverQueuedHint(account.rolloverQueuedUntil, now);
   const showRankTag =
     typeof rank === "number" &&
     rank > 0 &&
@@ -491,6 +504,19 @@ export function AccountRow({
               {showSeparateLowBadge ? (
                 <span class="inline-flex items-center rounded-full border border-warn/25 bg-warn-soft px-1.5 py-0.5 text-[12px] font-medium leading-tight text-warn">
                   Running Dry 🪫
+                </span>
+              ) : null}
+              {queuedHint ? (
+                <span
+                  title={
+                    account.rolloverQueuedUntil
+                      ? `Next rollover slot at ${formatClockTime(account.rolloverQueuedUntil)}`
+                      : undefined
+                  }
+                  class="tabular-nums inline-flex items-center gap-1 rounded-full border border-line bg-surface-muted px-2 py-0.5 text-[11px] font-medium leading-tight text-ink-muted"
+                >
+                  <Clock size={11} class="shrink-0" aria-hidden="true" />
+                  <span>{queuedHint}</span>
                 </span>
               ) : null}
             </div>

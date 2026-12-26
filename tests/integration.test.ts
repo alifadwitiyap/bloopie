@@ -21,10 +21,12 @@ import {
 import { MODEL_CATALOG_TTL_MS, savePanelCache } from "../src/core/panel-cache";
 import { rankAccount } from "../src/core/priority";
 import { quotaAttemptAfter, quotaRefreshAt } from "../src/core/quota-refresh";
+import { computeRolloverPlan } from "../src/core/rollover";
 import {
   appendActivity,
   claimCronPoll,
   createSerializer,
+  defaultPersistedState,
   getStateDir,
   withDiskLock,
 } from "../src/core/state";
@@ -52,6 +54,7 @@ import {
   createPanelSnapshot,
   defaultView,
   type PanelState,
+  parsePanelSnapshot,
 } from "../src/shared/protocol";
 import { defaults, parseSettings, settingsSchema } from "../src/shared/settings";
 import { account, at, now } from "./fixtures";
@@ -88,6 +91,11 @@ test("Orca scalar settings and provider maps round trip and reject malformed val
     codex: "mini",
   });
   assert.equal(parseSettings({}).recommendationQuotaThresholdPercent, 5);
+  assert.deepEqual(
+    parseSettings({ providerStrategies: '{"codex":{"mode":"rollover","manualGapMinutes":90}}' })
+      .providerStrategies,
+    { codex: { mode: "rollover", manualGapMinutes: 90 } },
+  );
   for (const raw of [
     { recommendationQuotaThresholdPercent: -1 },
     { sharedMinRemainingPercent: -1 },
@@ -105,8 +113,253 @@ test("Orca scalar settings and provider maps round trip and reject malformed val
     { autoBoopEnabled: "false" },
     { activeHoursStart: "24:00" },
     { providerCustomArgs: { claude: "--args" } },
+    { providerStrategies: { Codex: { mode: "instant" } } },
+    { providerStrategies: { codex: { mode: "unknown" } } },
+    { providerStrategies: { codex: { mode: "rollover", manualGapMinutes: 181 } } },
+    { providerStrategies: { codex: { mode: "rollover", manualGapMinutes: 1.5 } } },
   ])
     assert.throws(() => parseSettings(raw));
+});
+
+test("panel cache validates optional Rollover eligibility and queue time", () => {
+  const state: PanelState = {
+    accounts: [{ ...account(), rolloverEligible: false, rolloverQueuedUntil: now + 60_000 }],
+    settings: defaults,
+    uiViewState: defaultView,
+    activity: [],
+    models: {},
+    osScheduled: false,
+  };
+  const snapshot = createPanelSnapshot(state, now);
+  const read = parsePanelSnapshot(snapshot, now);
+  assert.equal(read?.accounts[0]?.rolloverQueuedUntil, now + 60_000);
+  assert.equal(read?.accounts[0]?.rolloverEligible, false);
+  const [cached] = snapshot.accounts;
+  assert.ok(cached);
+  assert.equal(
+    parsePanelSnapshot({ ...snapshot, accounts: [{ ...cached, rolloverEligible: "false" }] }, now),
+    null,
+  );
+  delete cached.rolloverEligible;
+  assert.ok(parsePanelSnapshot(snapshot, now));
+  cached.rolloverQueuedUntil = Infinity;
+  assert.equal(parsePanelSnapshot(snapshot, now), null);
+});
+
+test("palette and panel batches share Rollover scheduling, with guarded panel override", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-rollover-"));
+  setFixtureEnv(t, { PATH: dir, BLOOPIE_STATE_DIR: dir });
+  t.after(async () => {
+    await deactivate();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const time = Date.now();
+  const future = (minutes: number) => new Date(time + minutes * 60_000).toISOString();
+  const active = account({
+    accountId: "active",
+    fiveHourResetsAt: future(270),
+    weeklyResetsAt: future(3000),
+  });
+  const idle = account({
+    profileDir: "private",
+    accountId: "idle",
+    fiveHourUsedPercent: 0,
+    fiveHourResetsAt: null,
+    weeklyResetsAt: future(3000),
+  });
+  const cooldown = { ...idle, accountId: "cooldown" };
+  const low = {
+    ...idle,
+    accountId: "low",
+    weeklyRemainingPercent: 20,
+    weeklyResetsAt: future(6000),
+  };
+  const noProfile = {
+    ...idle,
+    accountId: "no-profile",
+    profileDir: undefined,
+    weeklyResetsAt: future(600),
+  };
+  const excluded = { ...idle, accountId: "excluded" };
+  const exhausted = { ...idle, accountId: "exhausted", weeklyRemainingPercent: 0 };
+  let snapshots = [idle, low, noProfile];
+  const state = defaultPersistedState();
+  state.meta["claude:excluded"] = { isShared: false, excludedFromAutoBoop: true };
+  state.ledger["claude:cooldown"] = { lastBoopAt: time, lastCycleKey: "idle" };
+  await writeFile(join(dir, "state.json"), JSON.stringify(state));
+  for (const adapter of [claude, codex, antigravity]) {
+    t.mock.method(adapter, "isInstalled", async () => adapter === claude);
+    t.mock.method(adapter, "fetchAccounts", async () => (adapter === claude ? snapshots : []));
+    t.mock.method(adapter, "listAvailableModels", async () => []);
+  }
+  const booped: string[] = [];
+  t.mock.method(claude, "sendBoop", async (target: { accountId: string }) => {
+    booped.push(target.accountId);
+    return { status: "booped" };
+  });
+  let request!: (action: Action) => Promise<PanelState>;
+  let palette!: () => Promise<string>;
+  const noop = () => ({ dispose() {} });
+  await activate(
+    {
+      host: { call: async () => ({}) },
+      events: { on: noop },
+      commands: {
+        register(key: string, callback: typeof palette) {
+          if (key === "boop.boopAll") palette = callback;
+          return noop();
+        },
+      },
+      storage: { get: async () => undefined, set: async () => {} },
+      settings: {
+        get: async () => ({ autoBoopEnabled: false }),
+        set: async () => {},
+        onDidChange: noop,
+      },
+      panels: {
+        handle(_: string, fn: typeof request) {
+          request = fn;
+          return noop();
+        },
+        post: noop,
+      },
+      log: noop,
+    } as unknown as OrcaWorkerApi,
+    async () => false,
+  );
+  const instant = await request({ type: "state" });
+  assert.deepEqual(instant.settings.providerStrategies, {});
+  const pair = instant.accounts.filter(
+    ({ accountId }) => accountId === "idle" || accountId === "no-profile",
+  );
+  assert.equal(pair.length, 2);
+  assert.ok(pair.every((item) => !Object.hasOwn(item, "profileDir")));
+  const draft = parseSettings({
+    ...instant.settings,
+    providerStrategies: { claude: { mode: "rollover" } },
+  });
+  const preview = computeRolloverPlan("claude", pair, draft, {}, Date.now());
+  assert.equal(preview.eligibleCount, 1);
+  assert.equal(preview.gapMinutes, 0);
+  const strict = { ...draft, autoBoopMinWeeklyPercent: 30 };
+  const checkPreview = (state: PanelState, settings: typeof draft, count: number, gap: number) => {
+    const snapshot = parsePanelSnapshot(createPanelSnapshot(state, time), time);
+    assert.ok(snapshot);
+    const plan = computeRolloverPlan("claude", snapshot.accounts, settings, {}, time);
+    assert.deepEqual([plan.eligibleCount, plan.gapMinutes], [count, gap]);
+  };
+  checkPreview(instant, strict, 1, 0);
+  checkPreview(instant, draft, 2, 150);
+  const saved = await request({ type: "settings", patch: { autoBoopMinWeeklyPercent: 30 } });
+  checkPreview(saved, draft, 2, 150);
+  checkPreview(saved, { ...draft, weeklyPaceGuardThresholdPercent: 30 }, 1, 0);
+  snapshots = [active, idle, cooldown, excluded, exhausted, noProfile];
+  await request({
+    type: "settings",
+    patch: { providerStrategies: { claude: { mode: "rollover", manualGapMinutes: 90 } } },
+  });
+  assert.match(await palette(), /1 queued by Rollover/);
+  assert.deepEqual(booped, []);
+  const queued = await request({ type: "boopAll" });
+  const publicAccounts = createPanelSnapshot(queued, time).accounts;
+  const afterCooldown = computeRolloverPlan(
+    "claude",
+    publicAccounts,
+    queued.settings,
+    {},
+    time + 16 * 60_000,
+  );
+  assert.equal(afterCooldown.entries.has("claude:cooldown"), false);
+  assert.equal(afterCooldown.entries.get("claude:idle")?.nextBoopAt, time + 90 * 60_000);
+  assert.equal(
+    queued.accounts.find((item) => item.accountId === "idle")?.rolloverQueuedUntil,
+    time + 90 * 60_000,
+  );
+  assert.deepEqual(booped, []);
+  await request({ type: "boopAll", bypassRollover: true });
+  assert.deepEqual(booped, ["idle"]);
+});
+
+test("the headless cron pass defers a Rollover slot and boops a Shared account", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bloopie-rollover-cron-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const time = Date.now();
+  const idle = account({
+    accountId: "idle",
+    profileDir: "private",
+    fiveHourUsedPercent: 0,
+    fiveHourResetsAt: null,
+    weeklyResetsAt: new Date(time + 2 * 86_400_000).toISOString(),
+  });
+  const snapshots = [
+    {
+      ...idle,
+      accountId: "running",
+      fiveHourUsedPercent: 50,
+      fiveHourResetsAt: new Date(time + 270 * 60_000).toISOString(),
+    },
+    idle,
+    { ...idle, accountId: "shared" },
+  ];
+  const state = defaultPersistedState();
+  state.meta["claude:shared"] = { isShared: true, excludedFromAutoBoop: false };
+  await writeFile(join(dir, "state.json"), JSON.stringify(state));
+  await writeFile(
+    join(dir, "settings.json"),
+    JSON.stringify({
+      autoBoopEnabled: true,
+      providerStrategies: { claude: { mode: "rollover", manualGapMinutes: 90 } },
+    }),
+  );
+  const cli = join(dir, "fixture-cron.mjs");
+  await build({
+    stdin: {
+      contents: `
+        import { claude } from './src/providers/claude';
+        import { codex } from './src/providers/codex';
+        import { antigravity } from './src/providers/antigravity';
+        claude.isInstalled = async () => true;
+        codex.isInstalled = antigravity.isInstalled = async () => false;
+        claude.fetchAccounts = async () => ${JSON.stringify(snapshots)};
+        claude.sendBoop = async (account) => {
+          process.stdout.write(account.accountId + '\\n');
+          return { status: 'booped' };
+        };
+        await import('./src/cli-boop');
+      `,
+      resolveDir: process.cwd(),
+    },
+    outfile: cli,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    plugins: [
+      {
+        name: "fixture-session-state",
+        setup(plugin) {
+          plugin.onResolve({ filter: /^\.\/core\/switcher$/ }, () => ({
+            path: "session",
+            namespace: "fixture",
+          }));
+          plugin.onLoad({ filter: /^session$/, namespace: "fixture" }, () => ({
+            contents: "export async function detectProviderActive() { return false; }",
+          }));
+        },
+      },
+    ],
+  });
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "--cron"], {
+    env: { ...process.env, BLOOPIE_STATE_DIR: dir },
+    timeout: 10_000,
+  });
+  assert.equal(stdout.trim(), "shared\ncli-boop: 1 booped, 0 failed");
+  const saved = JSON.parse(await readFile(join(dir, "state.json"), "utf8"));
+  assert.deepEqual(Object.keys(saved.ledger), ["claude:shared"]);
+  assert.ok(
+    saved.activity.some(({ message }: { message: string }) =>
+      message.includes("claude:idle: rollover queued"),
+    ),
+  );
 });
 
 test("CLI invocation preserves special characters without a shell", async () => {
