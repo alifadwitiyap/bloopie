@@ -6,7 +6,7 @@
 
 **Auto-prime idle 5-hour AI usage timers, factor weekly limits, monitor active accounts across providers, and switch accounts natively in Orca.**
 
-`v1.4.2` · `Orca >=1.4.248` · `Node >=20` · `MIT License`
+`v1.4.2` · `Orca >=1.4.274` · `Node >=20` · `MIT License`
 
 [Features](#features) · [Previews](#previews) · [How It Works](#how-it-works) · [Installation](#installation) · [Commands](#commands) · [Settings](#settings) · [Development](#development)
 
@@ -74,7 +74,7 @@ Bloopie keeps your **Claude**, **Codex**, and **Antigravity** quotas visible rig
 
 ## Installation
 
-> **Requirements:** Orca `>= 1.4.248` (and Node.js `>= 20` for local development).
+> **Requirements:** Orca `>= 1.4.274` (and Node.js `>= 20` for local development).
 
 ### From Orca Plugin Catalog
 
